@@ -522,15 +522,35 @@ public class AntOcean extends ModelTask {
             }
             JSONArray ja = jo.getJSONArray("antOceanTaskVOList");
             for (int i = 0; i < ja.length(); i++) {
-                jo = ja.getJSONObject(i);
-                String taskStatus = jo.getString("taskStatus");
-                if (!TaskStatus.FINISHED.name().equals(taskStatus)) {
+                JSONObject taskObj = ja.getJSONObject(i);
+                String taskStatus = taskObj.getString("taskStatus");
+                String taskType = taskObj.getString("taskType");
+                JSONObject bizInfo = new JSONObject(taskObj.optString("bizInfo", "{}"));
+                String taskTitle = bizInfo.optString("taskTitle", taskType);
+                if (TaskStatus.FINISHED.name().equals(taskStatus)) {
+                    receiveReplicaTaskAward(taskType, taskTitle);
                     continue;
                 }
-                String taskType = jo.getString("taskType");
-                JSONObject bizInfo = new JSONObject(jo.getString("bizInfo"));
-                String taskTitle = bizInfo.getString("taskTitle");
-                receiveReplicaTaskAward(taskType, taskTitle);
+                if (!TaskStatus.TODO.name().equals(taskStatus)) {
+                    continue;
+                }
+                final String sc = taskObj.optString("sceneCode", "ANTOCEAN_AVATAR_TASK");
+                OceanGameStep gs = tryOceanGameStep(taskObj, bizInfo, "ANTOCEAN_AVATAR_TASK", "ANTOCEAN_AVATAR_TASK",
+                        () -> findReplicaTaskItem(taskType),
+                        () -> AntOceanRpcCall.finishTask(sc, taskType),
+                        () -> jsonOrNull(AntOceanRpcCall.receiveReplicaTaskAward(taskType)),
+                        () -> TaskAttemptPolicy.isDone(probeReplicaStatus(sc, taskType)));
+                if (gs.outcome == GameTask.GameReportOutcome.COMPLETED) {
+                    if (gs.claimedInside) {
+                        Log.other("神奇海洋🐳完成并领取[" + taskTitle + "]奖励#获得[潘多拉能量*" + gs.gained + "]");
+                    } else {
+                        receiveReplicaTaskAward(taskType, taskTitle);
+                    }
+                } else if (gs.outcome == GameTask.GameReportOutcome.NOT_GAME) {
+                    Log.i("潘多拉任务跳过需真实行为完成[" + taskTitle + "]");
+                } else {
+                    Log.i("潘多拉任务本轮游戏未确认完成[" + taskTitle + "]");
+                }
             }
         } catch (Throwable t) {
             Log.err(TAG, "queryReplicaTaskList err:", t);
@@ -934,8 +954,32 @@ public class AntOcean extends ModelTask {
                 if (TaskStatus.RECEIVED.name().equals(taskStatus)) {
                     continue;
                 }
-                if (TaskStatus.TODO.name().equals(taskStatus) && !finishOceanTask(jo)) {
-                    continue;
+                if (TaskStatus.TODO.name().equals(taskStatus)) {
+                    boolean handledGame = false;
+                    if (!AntOceanAntiepTaskList.getValue().contains(taskTitle)) {
+                        OceanGameStep gs = tryOceanGameStep(jo, bizInfo, sceneCode, sceneCode,
+                                () -> findOceanTaskItem(sceneCode, taskType),
+                                () -> AntOceanRpcCall.finishTask(sceneCode, taskType),
+                                () -> jsonOrNull(AntOceanRpcCall.receiveTaskAward(sceneCode, taskType)),
+                                () -> TaskAttemptPolicy.isDone(probeOceanStatus(sceneCode, taskType)));
+                        if (gs.outcome != GameTask.GameReportOutcome.NOT_GAME) {
+                            handledGame = true;
+                            if (gs.outcome == GameTask.GameReportOutcome.COMPLETED) {
+                                if (gs.claimedInside) {
+                                    Log.other("海洋任务🎖️完成并领取[" + taskTitle + "]"
+                                            + (gs.gained > 0 ? "奖励#获得[" + gs.gained + "块拼图]" : ""));
+                                } else {
+                                    TimeUtil.sleep(500);
+                                    receiveTaskAward(sceneCode, taskType, taskTitle);
+                                }
+                            } else {
+                                Log.i("海洋任务本轮游戏未确认完成[" + taskTitle + "]");
+                            }
+                        }
+                    }
+                    if (handledGame || !finishOceanTask(jo)) {
+                        continue;
+                    }
                 }
                 TimeUtil.sleep(500);
 
@@ -1074,6 +1118,207 @@ public class AntOcean extends ModelTask {
     private static TaskAttemptPolicy.ProbeResult probeOceanStatus(String sceneCode, String taskType) {
         // statusOf 返回 null 表示该项不匹配
         return TaskAttemptPolicy.probeByList(TAG, AntOceanRpcCall::queryTaskList, "antOceanTaskVOList",
+                jo -> MessageUtil.checkResultCode(TAG, jo),
+                t -> sceneCode.equals(t.optString("sceneCode")) && taskType.equals(t.optString("taskType"))
+                        ? t.optString("taskStatus") : null);
+    }
+
+    private static final class OceanGameStep {
+        final GameTask.GameReportOutcome outcome;
+        final boolean claimedInside;
+        final int gained;
+
+        OceanGameStep(GameTask.GameReportOutcome outcome, boolean claimedInside, int gained) {
+            this.outcome = outcome;
+            this.claimedInside = claimedInside;
+            this.gained = gained;
+        }
+    }
+
+    /**
+     * 海洋三入口共用的游戏/时长任务分流：时长与浏览类走本家极速/多档逐档结项，动作游戏走厂商动作码上报，
+     * 全程以本入口列表回读为准；返回 NOT_GAME 表示非游戏/时长任务交调用方原流程。
+     * 多档内部已逐档领取（claimedInside=true，附带真实累加获得数），单档由外层按本入口原领奖方法领取。
+     */
+    private static OceanGameStep tryOceanGameStep(JSONObject taskBaseInfo, JSONObject bizInfo,
+                                                  String defaultScene, String defaultChannel,
+                                                  java.util.function.Supplier<JSONObject> itemSupplier,
+                                                  java.util.function.Supplier<String> finishRpc,
+                                                  java.util.function.Supplier<JSONObject> claimRpc,
+                                                  java.util.function.Supplier<Boolean> doneCheck) {
+        if (taskBaseInfo == null || bizInfo == null) {
+            return new OceanGameStep(GameTask.GameReportOutcome.NOT_GAME, false, 0);
+        }
+        String taskType = taskBaseInfo.optString("taskType", "");
+        String sceneCode = taskBaseInfo.optString("sceneCode", "");
+        if (sceneCode.isEmpty()) {
+            sceneCode = defaultScene;
+        }
+        String title = bizInfo.optString("taskTitle", "");
+        String taskDesc = bizInfo.optString("taskDesc", bizInfo.optString("taskContent", ""));
+        String taskJumpUrl = bizInfo.optString("taskJumpUrl", bizInfo.optString("targetUrl", ""));
+        String hint = GameTask.buildTaskHint(title, bizInfo);
+
+        // 时长极速结项只认服务端明确的浮球/倒计时/逛玩标记，不能仅凭描述含「30s」字样（导流会场非浮球任务不支持结项）
+        boolean floatBall = GameTask.isFloatBallDurationTask(taskBaseInfo)
+                || "VISIT_FLOAT_BALL".equals(bizInfo.optString("taskProdPlayType"))
+                || GameTask.isCountDownGameTask(bizInfo);
+        boolean llrw = GameTask.isLlrwBrowseKey(taskType, taskJumpUrl);
+        int timeCount = bizInfo.optInt("timeCount", 0);
+        boolean descSeconds = (taskDesc + " " + title).matches(".*[0-9]+\\s*(?:s|S|秒).*")
+                && !taskJumpUrl.contains("outer_multi_type_task");
+        boolean isDurationLike = floatBall || llrw
+                || (bizInfo.optBoolean("isStrollTask", false) && (timeCount > 0 || descSeconds));
+
+        if (isDurationLike) {
+            int[] cr = currentRights(itemSupplier, taskBaseInfo);
+            if (cr[1] > 1) {
+                final int beforeRights = cr[0];
+                int[] gained = {0};
+                GameTask.MultiStageResult ms = GameTask.runMultiStageTask(itemSupplier, finishRpc,
+                        () -> claimOnce(claimRpc, gained));
+                // 末档已推进但领奖未成功的再补领一次，防多档停在最后一档漏领
+                JSONObject afterMs = itemSupplier != null ? itemSupplier.get() : null;
+                if (afterMs != null && ("FINISHED".equals(afterMs.optString("taskStatus"))
+                        || "TO_RECEIVE".equals(afterMs.optString("taskStatus")))) {
+                    claimOnce(claimRpc, gained);
+                }
+                boolean anyProgress = ms.finishedAll || gained[0] > 0 || ms.rightsTimes > beforeRights;
+                return new OceanGameStep(anyProgress ? GameTask.GameReportOutcome.COMPLETED
+                        : GameTask.GameReportOutcome.ATTEMPTED, true, gained[0]);
+            }
+            GameTask.GameReportOutcome r = GameTask.finishDurationTaskFast(
+                    "ocean::" + sceneCode + "::" + taskType + "#" + cr[0],
+                    () -> Boolean.TRUE.equals(doneCheck.get()), finishRpc);
+            return new OceanGameStep(r, false, 0);
+        }
+
+        // 交易与纯浏览任务不当作游戏动作上报，交调用方原流程
+        if (title.contains("充值") || title.contains("支付") || title.contains("付款")
+                || GameTask.isPureBrowseTask(title, hint)) {
+            return new OceanGameStep(GameTask.GameReportOutcome.NOT_GAME, false, 0);
+        }
+        String appId = GameTask.extractGameAppId(taskJumpUrl);
+        // 网页会场类非纯浏览任务不支持直接结项，不回落普通伪申报以免被自动拉黑
+        if (taskJumpUrl.contains("render.alipay.com")) {
+            return new OceanGameStep(GameTask.GameReportOutcome.ATTEMPTED, false, 0);
+        }
+        if (appId == null || appId.length() < 12 || GameTask.isGenericGameHubTitle(title)) {
+            return new OceanGameStep(GameTask.GameReportOutcome.NOT_GAME, false, 0);
+        }
+
+        // 目标次数优先取服务端 taskRequire，缺失时从玩法描述首段提取（如「完成10个居民订单」）
+        int taskRequire = taskBaseInfo.optInt("taskRequire", 0);
+        if (taskRequire <= 0) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("([0-9]+)").matcher(taskDesc);
+            if (m.find()) {
+                try {
+                    int num = Integer.parseInt(m.group(1));
+                    if (num > 0 && num <= 60) {
+                        taskRequire = num;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        GameTask.GameReportOutcome gr = GameTask.handleTargetUrlTask(taskJumpUrl, defaultChannel,
+                sceneCode + "::" + taskType, title, hint,
+                () -> Boolean.TRUE.equals(doneCheck.get()), taskRequire);
+        return new OceanGameStep(gr, false, 0);
+    }
+
+    private static int[] currentRights(java.util.function.Supplier<JSONObject> itemSupplier, JSONObject fallback) {
+        int r = fallback.optInt("rightsTimes", 0);
+        int l = fallback.optInt("rightsTimesLimit", 1);
+        if (itemSupplier != null) {
+            try {
+                JSONObject cur = itemSupplier.get();
+                if (cur != null) {
+                    r = cur.optInt("rightsTimes", r);
+                    l = cur.optInt("rightsTimesLimit", l);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return new int[]{Math.max(r, 0), Math.max(l, 1)};
+    }
+
+    private static boolean claimOnce(java.util.function.Supplier<JSONObject> claimRpc, int[] gained) {
+        try {
+            JSONObject jo = claimRpc.get();
+            if (jo == null) {
+                return false;
+            }
+            boolean ok = MessageUtil.checkSuccess(TAG, jo) || MessageUtil.checkResultCode(TAG, jo);
+            if (ok) {
+                int inc = jo.optInt("incAwardCount", 0);
+                if (inc > 0) {
+                    gained[0] += inc;
+                }
+            }
+            return ok;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static JSONObject jsonOrNull(String s) {
+        try {
+            return s == null || s.trim().isEmpty() ? null : new JSONObject(s);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static JSONObject findOceanTaskItem(String sceneCode, String taskType) {
+        JSONObject jo = jsonOrNull(AntOceanRpcCall.queryTaskList());
+        JSONArray arr = jo != null && MessageUtil.checkResultCode(TAG, jo) ? jo.optJSONArray("antOceanTaskVOList") : null;
+        for (int i = 0; arr != null && i < arr.length(); i++) {
+            JSONObject t = arr.optJSONObject(i);
+            if (t != null && sceneCode.equals(t.optString("sceneCode")) && taskType.equals(t.optString("taskType"))) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    private static JSONObject findReplicaTaskItem(String taskType) {
+        JSONObject jo = jsonOrNull(AntOceanRpcCall.queryReplicaTaskList());
+        JSONArray arr = jo != null && MessageUtil.checkResultCode(TAG, jo) ? jo.optJSONArray("antOceanTaskVOList") : null;
+        for (int i = 0; arr != null && i < arr.length(); i++) {
+            JSONObject t = arr.optJSONObject(i);
+            if (t != null && taskType.equals(t.optString("taskType"))) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    private static JSONObject findAntfishTaskItem(String taskType) {
+        JSONObject jo = jsonOrNull(AntOceanRpcCall.antfishListTask());
+        JSONArray arr = jo != null && MessageUtil.checkResultCode(TAG, jo) ? jo.optJSONArray("taskInfoList") : null;
+        for (int i = 0; arr != null && i < arr.length(); i++) {
+            JSONObject info = arr.optJSONObject(i);
+            JSONObject base = info != null ? info.optJSONObject("taskBaseInfo") : null;
+            if (base != null && taskType.equals(base.optString("taskType"))) {
+                try {
+                    JSONObject copy = new JSONObject(base.toString());
+                    JSONObject tr = info.optJSONObject("taskRights");
+                    if (tr != null) {
+                        copy.put("rightsTimes", tr.optInt("rightsTimes", copy.optInt("rightsTimes", 0)));
+                        copy.put("rightsTimesLimit", tr.optInt("rightsTimesLimit", copy.optInt("rightsTimesLimit", 1)));
+                    }
+                    return copy;
+                } catch (Throwable ignored) {
+                    return base;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static TaskAttemptPolicy.ProbeResult probeReplicaStatus(String sceneCode, String taskType) {
+        return TaskAttemptPolicy.probeByList(TAG, AntOceanRpcCall::queryReplicaTaskList, "antOceanTaskVOList",
                 jo -> MessageUtil.checkResultCode(TAG, jo),
                 t -> sceneCode.equals(t.optString("sceneCode")) && taskType.equals(t.optString("taskType"))
                         ? t.optString("taskStatus") : null);
@@ -1631,17 +1876,25 @@ public class AntOcean extends ModelTask {
                 if (AntOceanFishBlackList.getValue().contains(taskTitle)) {
                     continue;
                 }
-                // 处理其他 TODO 状态任务
-                // 处理其他 TODO 状态任务
+                // 游戏与时长任务走统一分流极速/上报完成并核对，不再把游戏任务送进普通伪申报误拉黑
                 if ("TODO".equals(taskStatus)) {
-                    boolean fishDone;
-                    // 浮球/浏览时长任务直接本家 finishTask 极速结项，避免 taskType 含 huishou 等字样被当回收交易拦截
-                    if (GameTask.isFloatBallDurationTask(taskBaseInfo)) {
-                        int fRights = taskRights != null ? taskRights.optInt("rightsTimes", 0) : 0;
-                        fishDone = GameTask.finishDurationTaskFast("fish::" + taskType + "#" + fRights,
-                                () -> TaskAttemptPolicy.isDone(probeAntfishStatus(taskType)),
-                                () -> AntOceanRpcCall.antfishFinishTask(taskType))
-                                == GameTask.GameReportOutcome.COMPLETED;
+                    boolean fishDone = false;
+                    OceanGameStep gs = tryOceanGameStep(taskBaseInfo, bizInfo, "ANTAIFISH", "ANTAIFISH",
+                            () -> findAntfishTaskItem(taskType),
+                            () -> AntOceanRpcCall.antfishFinishTask(taskType),
+                            () -> jsonOrNull(AntOceanRpcCall.antfishReceiveTaskAward(taskType)),
+                            () -> TaskAttemptPolicy.isDone(probeAntfishStatus(taskType)));
+                    if (gs.outcome != GameTask.GameReportOutcome.NOT_GAME) {
+                        if (gs.outcome == GameTask.GameReportOutcome.COMPLETED) {
+                            if (gs.claimedInside) {
+                                Log.other("摸鱼任务🎖️完成并领取[" + taskTitle + "]获得摸鱼次数*"
+                                        + (gs.gained > 0 ? gs.gained : awardCount));
+                            } else {
+                                fishDone = true;
+                            }
+                        } else {
+                            Log.i("摸鱼任务本轮游戏未确认完成[" + taskTitle + "]");
+                        }
                     } else {
                         fishDone = antfishFinishTask(taskTitle, taskType);
                     }
