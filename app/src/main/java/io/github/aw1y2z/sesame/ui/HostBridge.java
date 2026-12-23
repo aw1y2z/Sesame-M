@@ -119,6 +119,8 @@ public final class HostBridge {
         // 定向：不设包名会被同设备任意应用收到
         request.setPackage(HOST_PACKAGE);
         request.putExtra("challenge", challenge);
+        // stopped 状态的宿主收不到普通广播
+        request.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
         try {
             app.sendBroadcast(request);
         } catch (Throwable t) {
@@ -168,6 +170,8 @@ public final class HostBridge {
             if (exec) {
                 intent.putExtra("exec", true);
             }
+            // stopped 状态宿主不带此 flag 时系统只拉进程而不派发广播，动作会丢
+            intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
             app.sendBroadcast(intent);
             return true;
         } catch (Throwable t) {

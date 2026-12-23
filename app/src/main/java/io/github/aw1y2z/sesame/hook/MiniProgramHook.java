@@ -8,6 +8,7 @@ import io.github.aw1y2z.sesame.util.compat.XC_MethodHook;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -25,11 +26,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 小程序网络抓包（游戏等小程序数据），移植自上游 1.8.9.1。
- *
- * <p>小程序插件 dex 中的网络类延迟加载，故同时 hook 直接类与 {@code ClassLoader.loadClass}。
- * 只读记录，不修改请求参数与响应内容；开关沿用日志页的「抓包记录」({@code AppConfig.enableDebugLog})，
- * 与 RPC 抓包共用同一开关，可随开关即时装卸。
+ * 小程序网络抓包（只读不改请求与响应）：插件网络类延迟加载，需同时 hook 已加载类与 ClassLoader.loadClass。
+ * 开关沿用日志页「抓包记录」（AppConfig.enableDebugLog），与 RPC 抓包共用并可即时装卸。
  */
 public final class MiniProgramHook {
 
@@ -40,6 +38,10 @@ public final class MiniProgramHook {
             "com.alipay.android.phone.event.ariver.network.HttpRequestResponseTrigger";
     private static final String ASYNC_REQUEST_HANDLER_CLASS =
             "com.alipay.android.phone.wallet.aompnetwork.request.AsyncRequestHandler";
+    private static final String CRV_REQUEST_PROXY_CLASS =
+            "com.alibaba.xriver.android.proxy.CRVRequestProxy";
+    private static final String TINY_REQUEST_EXT_CLASS =
+            "com.alipay.android.phone.wallet.aompnetwork.request.TinyAppRequestExtension";
 
     /** 单条日志最大长度，防止走子记录等超长内容刷爆日志 */
     private static final int MAX_LOG_LEN = 20000;
@@ -47,15 +49,17 @@ public final class MiniProgramHook {
     /** 非业务域名：日志埋点/监控/小程序包静态资源 CDN，命中即不记录 */
     private static final String[] MINI_HOST_BLACKLIST = {
             "hybrid.alipay-eco.com", "xxl-log", "mmstat", "amdc.", "arms",
-            "alicdn.com", "tbcdn.cn", "alipayobjects.com", "gtimg.cn"
+            "alicdn.com", "tbcdn.cn", "alipayobjects.com", "gtimg.cn",
+            "shushu-receiver", "gravity-engine"
     };
 
     /** 静态资源后缀（按 ? 之前的路径判断）：命中即不记录 */
     private static final String[] MINI_STATIC_SUFFIX = {
             ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico",
             ".svg", ".woff", ".woff2", ".ttf", ".html", ".htm", ".mp4", ".mp3", ".json",
-            // 游戏引擎资源：Unity/白鹭的 AssetBundle、贴图清单、骨骼动画等，实测占抓包量 90%+
-            ".txt", ".ab", ".dat", ".bin", ".bytes", ".atlas", ".skel", ".plist", ".prefab", ".asset"
+            // 游戏引擎资源后缀（AssetBundle、贴图、骨骼、材质、manifest 等），非接口报文
+            ".txt", ".ab", ".dat", ".bin", ".bytes", ".atlas", ".skel", ".plist", ".prefab", ".asset",
+            ".assetbundle", ".unityweb", ".data", ".mf", ".bundle", ".wasm"
     };
 
     /** 游戏资源目录：命中即不记录（CDN 路径里 Assets/ab 包占绝大多数） */
@@ -86,19 +90,55 @@ public final class MiniProgramHook {
     private static final List<XC_MethodHook.Unhook> sUnhooks =
             Collections.synchronizedList(new ArrayList<XC_MethodHook.Unhook>());
 
+    /** CRV my.request 暂存队列（URL -> FIFO），等 handleResponse 配对一次输出 */
+    private static final Map<String, List<String[]>> crvPendingByUrl =
+            Collections.synchronizedMap(new LinkedHashMap<String, List<String[]>>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<String[]>> eldest) {
+                    return size() > 200;
+                }
+            });
+
+    /** 已由 CRV 输出的 URL：CRV 响应同样会广播到 ariver 响应扩展点，需去重防 Java 侧再记一条 */
+    private static final Map<String, Long> crvHandledUrls =
+            Collections.synchronizedMap(new LinkedHashMap<String, Long>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > 300;
+                }
+            });
+
+    /** 额外抓包目标类（按 Class 去重，兼容插件多 ClassLoader 各加载一份） */
+    private static final Set<Class<?>> hookedCaptureClasses =
+            Collections.newSetFromMap(new ConcurrentHashMap<Class<?>, Boolean>());
+    private static final Set<ClassLoader> probedLoaders =
+            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<ClassLoader, Boolean>()));
+    private static volatile boolean hooksInstalled;
+    private static volatile long lastProbeAt;
+
     /**
-     * 安装小程序抓包 hook。由 {@code ApplicationHook} 在宿主进程 attach 后调用。
-     * 开关沿用日志页的「抓包记录」，未开启时直接返回。
+     * 安装小程序抓包 hook（幂等）。开关为日志页「抓包记录」，未开启时卸载已有 hook。
      */
     public static synchronized void install(ClassLoader classLoader, String processName) {
-        sClassLoader = classLoader;
-        sProcessName = processName == null ? "" : processName;
         if (!miniDebugEnabled()) {
+            uninstall();
             return;
         }
-        tryHookMiniNetworkClass(MINI_RESP_CLASS);
-        tryHookMiniNetworkClass(ASYNC_REQUEST_HANDLER_CLASS);
-        installDeferredNetworkHook();
+        sClassLoader = classLoader;
+        sProcessName = processName == null ? "" : processName;
+        if (!hooksInstalled) {
+            hooksInstalled = true;
+            tryHookMiniNetworkClass(MINI_RESP_CLASS);
+            tryHookMiniNetworkClass(ASYNC_REQUEST_HANDLER_CLASS);
+            installDeferredNetworkHook();
+        }
+        for (String clsName : new String[]{CRV_REQUEST_PROXY_CLASS, TINY_REQUEST_EXT_CLASS}) {
+            try {
+                hookCaptureClassIfTarget(Class.forName(clsName, false, classLoader));
+            } catch (Throwable ignored) {
+            }
+        }
+        probeLoader(classLoader);
     }
 
     /** 卸载已安装的 hook；「抓包记录」关闭时调用 */
@@ -112,7 +152,14 @@ public final class MiniProgramHook {
             }
             sUnhooks.clear();
         }
+        hooksInstalled = false;
         deferredHookedClasses.clear();
+        hookedCaptureClasses.clear();
+        probedLoaders.clear();
+        crvPendingByUrl.clear();
+        crvHandledUrls.clear();
+        pendingMiniRequests.clear();
+        modelFieldsCache.clear();
     }
 
     private static void tryHookMiniNetworkClass(String className) {
@@ -164,6 +211,15 @@ public final class MiniProgramHook {
         String url = args[0].toString();
         if (!isGameApi(url)) {
             return;
+        }
+        Long crvAt = crvHandledUrls.remove(url);
+        if (crvAt != null && System.currentTimeMillis() - crvAt < 10_000) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastProbeAt > 10_000) {
+            lastProbeAt = now;
+            probeLoader(thisObject != null ? thisObject.getClass().getClassLoader() : sClassLoader);
         }
         ensureAsyncRequestHook(thisObject != null ? thisObject.getClass().getClassLoader() : sClassLoader);
         String body = args[1] != null ? clip(deepPrettyJson(args[1].toString())) : "";
@@ -476,6 +532,7 @@ public final class MiniProgramHook {
                     Object result = p.getResult();
                     if (result instanceof Class) {
                         hookMiniNetworkClass((Class<?>) result);
+                        hookCaptureClassIfTarget((Class<?>) result);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -565,6 +622,328 @@ public final class MiniProgramHook {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /** 对扩展抓包类挂载对应入口；按 Class 去重 */
+    private static void hookCaptureClassIfTarget(Class<?> clazz) {
+        if (clazz == null || !miniDebugEnabled()) {
+            return;
+        }
+        String name = clazz.getName();
+        boolean isCrV = CRV_REQUEST_PROXY_CLASS.equals(name);
+        boolean isTinyHttp = TINY_REQUEST_EXT_CLASS.equals(name);
+        if (!isCrV && !isTinyHttp) {
+            return;
+        }
+        if (!hookedCaptureClasses.add(clazz)) {
+            return;
+        }
+        try {
+            if (isCrV) {
+                hookAllMethodsByName(clazz, "handleRequest", crvReqHook);
+                hookAllMethodsByName(clazz, "handleResponse", crvRespHook);
+            } else {
+                hookAllMethodsByName(clazz, "request", tinyHttpReqHook);
+                hookAllMethodsByName(clazz, "httpRequest", tinyHttpReqHook);
+            }
+            Log.debug("小程序抓包扩展hook已安装: " + name + " 进程=" + sProcessName);
+        } catch (Throwable t) {
+            Log.debug("小程序抓包扩展hook安装失败: " + name + " " + t);
+        }
+    }
+
+    /** 插件类可能在独立 bundle ClassLoader 下：沿已知 loader 父链用 Class.forName 探测补挂（不钩 Class.forName/loadClass 两参方法） */
+    private static void probeLoader(ClassLoader loader) {
+        if (!miniDebugEnabled()) {
+            return;
+        }
+        String[] names = {CRV_REQUEST_PROXY_CLASS, TINY_REQUEST_EXT_CLASS,
+                MINI_RESP_CLASS, ASYNC_REQUEST_HANDLER_CLASS};
+        ClassLoader cl = loader;
+        int hops = 0;
+        while (cl != null && hops++ < 8 && probedLoaders.size() < 128) {
+            if (probedLoaders.contains(cl)) {
+                cl = cl.getParent();
+                continue;
+            }
+            probedLoaders.add(cl);
+            for (String name : names) {
+                try {
+                    Class<?> c = Class.forName(name, false, cl);
+                    if (MINI_RESP_CLASS.equals(name) || ASYNC_REQUEST_HANDLER_CLASS.equals(name)) {
+                        hookMiniNetworkClass(c);
+                    } else {
+                        hookCaptureClassIfTarget(c);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                cl = cl.getParent();
+            } catch (Throwable t) {
+                break;
+            }
+        }
+    }
+
+    /** 插件请求扩展只暂存参数，统一由 HttpRequestResponseTrigger.onHandleResponse 配对输出，避免多处重复记日志 */
+    private static final XC_MethodHook tinyHttpReqHook = new XC_MethodHook() {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam p) {
+            try {
+                if (!miniDebugEnabled() || p.args == null) {
+                    return;
+                }
+                Map<?, ?> params = null;
+                for (Object arg : p.args) {
+                    if (arg instanceof Map) {
+                        params = (Map<?, ?>) arg;
+                        break;
+                    }
+                }
+                if (params == null || params.get("url") == null) {
+                    return;
+                }
+                Object data = params.get("data") != null ? params.get("data") : params.get("body");
+                String dataStr = data == null ? "" : (data instanceof String ? (String) data : toJsonStringSafe(data));
+                pendingMiniRequest(String.valueOf(params.get("url")),
+                        params.get("method") == null ? "GET" : String.valueOf(params.get("method")), dataStr);
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    /** C++ 内核 my.request 请求暂存：记录业务参数 data（无 data 时记完整参数表） */
+    private static final XC_MethodHook crvReqHook = new XC_MethodHook() {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam p) {
+            try {
+                if (!miniDebugEnabled() || p.args == null) {
+                    return;
+                }
+                Object paramsObj = findParamsObject(p.args);
+                Map<?, ?> params = paramsObj instanceof Map ? (Map<?, ?>) paramsObj : null;
+                String url = "";
+                String httpMethod = "GET";
+                String dataJson = "";
+                if (params != null) {
+                    url = params.get("url") == null ? "" : String.valueOf(params.get("url"));
+                    httpMethod = params.get("method") == null ? "GET" : String.valueOf(params.get("method"));
+                    Object d = params.get("data");
+                    if (d != null) {
+                        dataJson = d instanceof String ? (String) d : toJsonStringSafe(d);
+                    } else {
+                        dataJson = toJsonStringSafe(params);
+                    }
+                } else if (paramsObj != null) {
+                    dataJson = toJsonStringSafe(paramsObj);
+                    try {
+                        java.lang.reflect.Method opt = paramsObj.getClass().getMethod("opt", String.class);
+                        Object u = opt.invoke(paramsObj, "url");
+                        url = u == null ? "" : String.valueOf(u);
+                        Object m = opt.invoke(paramsObj, "method");
+                        if (m != null) {
+                            httpMethod = String.valueOf(m);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (url.length() == 0 || !isGameApi(url)) {
+                    return;
+                }
+                String body = dataJson.length() > 0 ? clip(deepPrettyJson(dataJson)) : "";
+                synchronized (crvPendingByUrl) {
+                    List<String[]> list = crvPendingByUrl.get(url);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        crvPendingByUrl.put(url, list);
+                    }
+                    if (list.size() < 32) {
+                        list.add(new String[]{httpMethod, body, String.valueOf(System.currentTimeMillis())});
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    private static Object findParamsObject(Object[] args) {
+        for (Object arg : args) {
+            if (arg != null && (arg instanceof Map || arg.getClass().getName().contains("JSONObject"))) {
+                return arg;
+            }
+        }
+        return null;
+    }
+
+    private static String procShort() {
+        int colon = sProcessName == null ? -1 : sProcessName.indexOf(':');
+        return colon >= 0 ? sProcessName.substring(colon + 1) : "main";
+    }
+
+    private static final XC_MethodHook crvRespHook = new XC_MethodHook() {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam p) {
+            try {
+                if (!miniDebugEnabled() || p.args == null || p.args.length < 2 || p.args[0] == null) {
+                    return;
+                }
+                String url = String.valueOf(p.args[0]);
+                if (!isGameApi(url)) {
+                    return;
+                }
+                // 无论是否配到暂存都标记已处理，防止随后到达的 Java 响应广播再记一条空参数记录
+                crvHandledUrls.put(url, System.currentTimeMillis());
+                String[] info = null;
+                synchronized (crvPendingByUrl) {
+                    List<String[]> list = crvPendingByUrl.get(url);
+                    if (list != null && !list.isEmpty()) {
+                        info = list.remove(0);
+                        if (list.isEmpty()) {
+                            crvPendingByUrl.remove(url);
+                        }
+                    }
+                }
+                String body = formatCrvBody(p.args[1] != null ? String.valueOf(p.args[1]) : "");
+                String methodLine = "CRV[" + procShort() + "] "
+                        + (info != null ? info[0] + " " : "") + url;
+                String reqBody = info != null ? info[1] : "";
+                long ts = info != null ? parseLongSafe(info[2]) : System.currentTimeMillis();
+                Log.debug("记录\n时间: " + ts + "\n方法: " + methodLine + "\n参数: " + reqBody + "\n数据: " + body + "\n");
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    /** 非 JSON 大响应多为未识别的二进制/文本资源，只留短预览防撑爆抓包日志 */
+    private static String formatCrvBody(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        String t = raw.trim();
+        if (t.startsWith("{") || t.startsWith("[")) {
+            return clip(deepPrettyJson(raw));
+        }
+        if (raw.length() > 500) {
+            return raw.substring(0, 120).replaceAll("\\r?\\n", " ") + "...<非JSON响应，总长=" + raw.length() + ">";
+        }
+        return raw.replaceAll("\\r?\\n", " ");
+    }
+
+    private static long parseLongSafe(String s) {
+        try {
+            return Long.parseLong(s);
+        } catch (Throwable ignored) {
+            return System.currentTimeMillis();
+        }
+    }
+
+    private static Set<Object> newVisitedSet() {
+        return Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+    }
+
+    private static String toJsonStringSafe(Object obj) {
+        try {
+            Object t = toJsonTree(obj, 8, newVisitedSet());
+            String s = t instanceof String ? (String) t : String.valueOf(t);
+            return clip(s);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 深度上限 8：外层参数嵌套可达 4~5 层，过浅会把内层列表截成类名 */
+    private static Object toJsonTree(Object obj, int depth, Set<Object> visited) throws Exception {
+        if (obj == null) {
+            return JSONObject.NULL;
+        }
+        if (obj instanceof String) {
+            String s = (String) obj;
+            return s.length() > 6000 ? s.substring(0, 6000) + "...(clip)" : s;
+        }
+        if (obj instanceof Number || obj instanceof Boolean) {
+            return obj;
+        }
+        if (obj instanceof JSONObject || obj instanceof JSONArray) {
+            return obj;
+        }
+        if (obj instanceof Character || obj instanceof Enum) {
+            return obj.toString();
+        }
+        if (obj instanceof byte[]) {
+            return "<byte[" + ((byte[]) obj).length + "]>";
+        }
+        if (depth <= 0 || visited.size() > 512) {
+            return obj.getClass().getSimpleName();
+        }
+        if (!visited.add(obj)) {
+            return "<ref>";
+        }
+        if (obj instanceof Map) {
+            JSONObject jo = new JSONObject();
+            int n = 0;
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) obj).entrySet()) {
+                if (e.getKey() == null) {
+                    continue;
+                }
+                jo.put(String.valueOf(e.getKey()), toJsonTree(e.getValue(), depth - 1, visited));
+                if (++n >= 120) {
+                    break;
+                }
+            }
+            return jo;
+        }
+        if (obj instanceof Collection) {
+            JSONArray arr = new JSONArray();
+            int n = 0;
+            for (Object v : (Collection<?>) obj) {
+                arr.put(toJsonTree(v, depth - 1, visited));
+                if (++n >= 120) {
+                    break;
+                }
+            }
+            return arr;
+        }
+        Class<?> cls = obj.getClass();
+        if (cls.isArray()) {
+            JSONArray arr = new JSONArray();
+            int len = Math.min(Array.getLength(obj), 120);
+            for (int i = 0; i < len; i++) {
+                arr.put(toJsonTree(Array.get(obj, i), depth - 1, visited));
+            }
+            return arr;
+        }
+        String clsName = cls.getName();
+        if (clsName.startsWith("android.") || clsName.startsWith("java.")) {
+            return clip(String.valueOf(obj));
+        }
+        JSONObject jo = new JSONObject();
+        Class<?> cur = cls;
+        int guard = 0;
+        int count = 0;
+        while (cur != null && cur != Object.class && guard++ < 5 && count < 80) {
+            for (Field f : cur.getDeclaredFields()) {
+                int mods = f.getModifiers();
+                if (Modifier.isStatic(mods) || f.isSynthetic()) {
+                    continue;
+                }
+                String fn = f.getName();
+                if (jo.has(fn)) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    jo.put(fn, toJsonTree(f.get(obj), depth - 1, visited));
+                    count++;
+                } catch (Throwable ignored) {
+                }
+                if (count >= 80) {
+                    break;
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return jo;
     }
 
     private static void addUnhook(XC_MethodHook.Unhook unhook) {

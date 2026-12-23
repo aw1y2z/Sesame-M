@@ -254,6 +254,53 @@ public class HanziToPinyin {
         public String target;
     }
 
+    /** 各声母起始区位码（GB2312），与 {@link #INITIALS} 一一对应。 */
+    private static final int[] AREA_CODE = {
+            1601, 1637, 1833, 2078, 2274, 2302, 2433, 2594, 2787, 3106, 3212,
+            3472, 3635, 3722, 3730, 3858, 4027, 4086, 4390, 4558, 4684, 4925,
+            5249, 5590,
+    };
+    private static final String INITIALS = "ABCDEFGHJKLMNOPQRSTWXYZ";
+
+    /** 拼音首字母（字母转小写、忽略数字与非汉字）：按 GB2312 区位码判声母，不依赖 Collator 排序 */
+    public static String initials(String text) {
+        if (TextUtils.isEmpty(text)) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (char c : text.toCharArray()) {
+            if (c >= 0x4E00 && c <= 0x9FA5) {
+                char ini = initialOf(c);
+                if (ini != 0) {
+                    sb.append(ini);
+                }
+            } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                sb.append(Character.toLowerCase(c));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static char initialOf(char hanzi) {
+        try {
+            byte[] bytes = String.valueOf(hanzi).getBytes("GB2312");
+            if (bytes.length < 2) {
+                return 0;
+            }
+            // 高/低字节各减 0xA0 得区号与位号
+            int qu = (bytes[0] & 0xFF) - 0xA0;
+            int wei = (bytes[1] & 0xFF) - 0xA0;
+            int code = qu * 100 + wei;
+            for (int i = 0; i < AREA_CODE.length - 1; i++) {
+                if (code >= AREA_CODE[i] && code < AREA_CODE[i + 1]) {
+                    return Character.toLowerCase(INITIALS.charAt(i));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
     protected HanziToPinyin(boolean hasChinaCollator) {
         mHasChinaCollator = hasChinaCollator;
     }
