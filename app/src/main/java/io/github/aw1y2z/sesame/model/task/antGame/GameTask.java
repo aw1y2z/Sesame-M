@@ -950,11 +950,11 @@ public final class GameTask {
             channel = cm.group(1);
         }
         if (!browseOnly) {
-            GameTask game = resolveAny(appId, channel, null, hint);
             String[] outerSpec = extractOuterTaskSpec(targetUrl, appId);
             String preferredAction = outerSpec != null ? outerSpec[0] : null;
             int preferredCount = outerSpec != null ? Integer.parseInt(outerSpec[1])
                     : (taskRequire > 0 ? Math.min(taskRequire, 60) : 0);
+            GameTask game = resolveAny(appId, channel, preferredAction, hint);
             // 厂商上报渠道取启动 query.channel（即 channel 变量）
             if (game != null && autoReport(game, channel, hint, verify, preferredAction, preferredCount)) {
                 Status.flagToday(dayFlag);
