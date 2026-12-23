@@ -72,6 +72,11 @@ public final class GoldenBeansGameCenter {
                     continue;
                 }
 
+                // 宝箱额度已满：不再上报，直接结束（避免把所有游戏逐个跑一遍）
+                if (quotaLimit > 0 && usedQuota >= quotaLimit) {
+                    Log.goldenBeans("金豆乐园🎮宝箱已满[" + usedQuota + "/" + quotaLimit + "]#不再上报");
+                    return true;
+                }
                 // 无抽奖次数：尝试游戏权益上报
                 int remainingDraws = Math.max(quotaLimit - usedQuota - quotaCanUse, 0);
                 Map<String, GameCandidate> candidates = collect(snapshot);
@@ -82,8 +87,8 @@ public final class GoldenBeansGameCenter {
                     if (Status.hasFlagToday(skipFlag(item))) {
                         continue;
                     }
+                    // 已收录的直接用；未收录的交给 resolveOrDiscover 现场识别（每 appId 每天一次）
                     if ((item.hasPendingReward() || remainingDraws > 0)
-                            && GameTask.matchAppId(item.appId) != null
                             && !failed.contains(item.key())
                             && !attempted.contains(item.key() + ":" + remainingDraws)) {
                         candidate = item;
@@ -101,11 +106,19 @@ public final class GoldenBeansGameCenter {
                 }
 
                 attempted.add(candidate.key() + ":" + remainingDraws);
-                GameTask gameTask = GameTask.matchAppId(candidate.appId);
+                // 候选的 iepTaskId 就是该游戏的动作码，直接作为 action 交给协议上报
+                GameTask gameTask = GameTask.resolveOrDiscover(candidate.appId,
+                        goldenbeansRpcCall.GAME_CHANNEL, candidate.taskId,
+                        "金豆乐园:" + candidate.appId, null);
                 if (gameTask == null) {
                     continue;
                 }
-                int remaining = Math.max(candidate.remainingRewards(), remainingDraws);
+                // 只补该游戏自己还缺的次数，不再按全局剩余额度放大
+                int remaining = Math.max(candidate.remainingRewards(), 0);
+                if (remaining <= 0) {
+                    failed.add(candidate.key());
+                    continue;
+                }
                 Log.goldenBeans("金豆乐园🎮游玩[" + gameTask.getTitle() + "]#目标[" + remaining + "]");
                 GoldenBeansSupport.pause(interval);
                 // 金豆乐园场景必须使用专用上报渠道 "goldenbean"，

@@ -26,6 +26,8 @@ import io.github.aw1y2z.sesame.util.XHelpers;
 import io.github.aw1y2z.sesame.util.compat.XC_LoadPackage;
 
 import java.lang.ref.WeakReference;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Objects;
 
 import java.text.SimpleDateFormat;
@@ -104,7 +106,8 @@ public class ApplicationHook extends XposedModule {
     @Getter
     private static final String modelVersion = BuildConfig.VERSION_NAME;
 
-    private static final Map<Object, Object[]> rpcHookMap = new ConcurrentHashMap<>();
+    // 回调对象可能是 JDK Proxy，用 IdentityHashMap 避免 put/get 触发其 hashCode()
+    private static final Map<Object, Object[]> rpcHookMap = Collections.synchronizedMap(new IdentityHashMap<>());
 
     private static final Map<String, PendingIntent> wakenAtTimeAlarmMap = new ConcurrentHashMap<>();
 
@@ -114,8 +117,8 @@ public class ApplicationHook extends XposedModule {
     @Getter
     private static volatile Object microApplicationContextObject = null;
 
-    // 新增：全局静态变量，存储当前进程名
-    public static volatile String processName; // 供其他方法（如 startIfNeeded）调用
+    /** 当前进程名 */
+    public static volatile String processName;
 
     /** 模块 App 自己的包名：须与 app/build.gradle 的 applicationId 一致，用于校验广播发送方 */
     private static final String MODULE_PACKAGE_NAME = "io.github.aw1y2z.sesame";
@@ -176,6 +179,22 @@ public class ApplicationHook extends XposedModule {
 
     @Getter
     private static volatile AlipayVersion alipayVersion = new AlipayVersion("");
+
+    /** 宿主全局 Context（未就绪时为 null），供拉起游戏等需要 Context 的场景使用 */
+    public static android.content.Context getContext() {
+        return context;
+    }
+
+    /** 宿主 ClassLoader：反射宿主内部类（如日志 AntEvent）时用 */
+    public static ClassLoader getClassLoader() {
+        return classLoader;
+    }
+
+    /** 当前宿主版本号字符串；未注入时返回空串（厂商上报拼 User-Agent 用） */
+    public static String getAlipayVersionString() {
+        AlipayVersion ver = alipayVersion;
+        return ver == null ? "" : ver.getVersionString();
+    }
 
     @Getter
     private static volatile boolean hooked = false;
@@ -304,8 +323,71 @@ public class ApplicationHook extends XposedModule {
     }
 
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        // 先提取进程名并赋值给全局变量
-        processName = lpparam.processName; // 新增：将 Xposed 提供的进程名赋值给全局变量
+        processName = lpparam.processName;
+        // 子进程（:lite* 等小游戏容器）：授权码只能在容器进程里取，这里起一个 worker 替主进程取码
+        if (ClassUtil.PACKAGE_NAME.equals(lpparam.packageName)
+                && !ClassUtil.PACKAGE_NAME.equals(lpparam.processName)) {
+            // 只有 :lite* 是 ariver 游戏容器，才有 Oauth2AuthCodeServiceImpl 的服务环境；
+            // 其他子进程（:push/:tools/:gpu_process 等）调用会直接 NPE，不要起 worker
+            if (lpparam.processName == null || !lpparam.processName.contains(":lite")) {
+                return;
+            }
+            try {
+                classLoader = lpparam.classLoader;
+                AuthCodeHelper.init(lpparam.classLoader);
+                new Thread(() -> {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try {
+                            Thread.sleep(1_500);
+                            for (String appId : AuthCodeBridge.pending()) {
+                                String code = AuthCodeHelper.fetchDirect(appId);
+                                if (code != null) {
+                                    AuthCodeBridge.put(appId, code);
+                                    Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
+                                }
+                            }
+                        } catch (InterruptedException e) {
+                            return;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, "authcode-worker").start();
+                Log.record("授权码桥🧩容器进程[" + lpparam.processName + "]已就绪");
+            } catch (Throwable t) {
+                Log.record("授权码桥⚠️容器进程挂载失败[" + lpparam.processName + "]:" + t);
+            }
+            // 弹窗/小游戏容器抓包（HTTP + RPC）：随「抓包记录」开关装卸，Activity.onResume 节流重读配置免重开生效
+            try {
+                MiniProgramHook.install(lpparam.classLoader, lpparam.processName);
+                installRpcRecordHook();
+                XHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                    private long lastCfgAt;
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastCfgAt < 3_000) {
+                            return;
+                        }
+                        lastCfgAt = now;
+                        try {
+                            AppConfig.load();
+                            if (AppConfig.INSTANCE.getEnableDebugLog()) {
+                                MiniProgramHook.install(lpparam.classLoader, lpparam.processName);
+                                installRpcRecordHook();
+                            } else {
+                                MiniProgramHook.uninstall();
+                                uninstallRpcRecordHook();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                Log.debug("容器抓包hook挂载异常[" + lpparam.processName + "]:" + t);
+            }
+            return;
+        }
         if (ClassUtil.PACKAGE_NAME.equals(lpparam.packageName) && ClassUtil.PACKAGE_NAME.equals(lpparam.processName)) {
             // 提前在锁内落标志：onPackageReady 与旧回调 handleLoadPackage 可能并发/重复触发，
             // 旧写法在方法末尾才置位，竞态下会重复执行整套 hook 与初始化
@@ -504,6 +586,8 @@ public class ApplicationHook extends XposedModule {
 
                         context = appService.getApplicationContext();
                         service = appService;
+                        // 载入游戏协议映射（模块自带 games.json）；失败只影响扩展游戏，内置条目不受影响
+                        io.github.aw1y2z.sesame.model.task.antGame.GameTask.load();
                         mainHandler = new Handler(Looper.getMainLooper());
                         mainTask = BaseTask.newInstance("MAIN_TASK", new Runnable() {
 
@@ -918,6 +1002,7 @@ public class ApplicationHook extends XposedModule {
                 UserIdMap.initUser(userId);
                 Model.initAllModel();
                 ConfigV2.load(userId);
+                io.github.aw1y2z.sesame.util.MessageUtil.releaseMisBlacklistedTasksOnce();
 
                 boolean enableModule = Model.getModel(BaseModel.class).getEnableField().getValue();
                 if (!enableModule) {

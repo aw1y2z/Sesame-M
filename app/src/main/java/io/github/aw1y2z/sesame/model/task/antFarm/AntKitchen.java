@@ -211,7 +211,8 @@ public class AntKitchen {
                     AntKitchenTaskListMap.add(title, title);
                     changed = true;
                 }
-                if (blackList != null && blackList.contains(title)) {
+                // 黑名单只挡去做，不挡已达成 FINISHED 领奖
+                if (blackList != null && blackList.contains(title) && !"FINISHED".equals(status)) {
                     Log.record("小鸡大厨任务[" + title + "]在黑名单中，跳过");
                     continue;
                 }

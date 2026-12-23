@@ -20,6 +20,7 @@ import io.github.aw1y2z.sesame.entity.CustomOption;
 import io.github.aw1y2z.sesame.model.base.TaskCommon;
 import io.github.aw1y2z.sesame.model.base.TaskAlternative;
 import io.github.aw1y2z.sesame.model.task.antFarm.AntFarm.TaskStatus;
+import io.github.aw1y2z.sesame.model.task.antGame.GameTask;
 import io.github.aw1y2z.sesame.model.task.antForest.AntForestV2;
 import io.github.aw1y2z.sesame.util.Log;
 import io.github.aw1y2z.sesame.util.MessageUtil;
@@ -314,6 +315,23 @@ public class AntDodo extends ModelTask {
                         // 周期/持续型任务：由真实行为推进、常驻列表且无 RPC 可完成，跳过（不尝试、不拉黑）
                         // 常驻列表、每轮结果相同；静默跳过
                         if (TaskAttemptPolicy.isCyclicTask(taskBaseInfo)) {
+                            continue;
+                        }
+                        String jumpUrl = bizInfo.optString("taskJumpUrl",
+                                bizInfo.optString("targetUrl", ""));
+                        String hint = GameTask.buildTaskHint(taskTitle, bizInfo);
+                        java.util.function.BooleanSupplier verifyDone =
+                                () -> TaskAttemptPolicy.isDone(probeDodoStatus(sceneCode, taskType));
+                        GameTask.GameReportOutcome gameOutcome = GameTask.isFloatBallDurationTask(taskBaseInfo)
+                                ? GameTask.finishDurationTaskFast(
+                                        "dodo::" + sceneCode + "/" + taskType, verifyDone,
+                                        () -> AntDodoRpcCall.finishTask(sceneCode, taskType))
+                                : GameTask.handleTargetUrlTask(
+                                        jumpUrl, "af-biodiversity", taskType, taskTitle, hint, verifyDone);
+                        if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
+                            if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
+                                receiveTaskAward(sceneCode, taskType, taskTitle);
+                            }
                             continue;
                         }
                         if (finishTask(sceneCode, taskType, taskTitle)) {

@@ -133,7 +133,7 @@ public class goldenbeans extends ModelTask {
                 gameResolved = GoldenBeansGameCenter.run(interval);
             }
             if (mineEnabled) {
-                GoldenBeansMiner.run(interval);
+                GoldenBeansMiner.run(interval, GoldenBeansTaskList.getValue());
             }
 
             if (manureEnabled) {

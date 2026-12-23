@@ -850,6 +850,78 @@ public class MessageUtil {
         }
     }
 
+    /** 一次性误拉黑释放清单：{模块名, 黑名单字段, 条目键}，只含非交易纯浏览/访问即得/自然存量达标项 */
+    private static final String[][] MIS_BLACKLIST_RELEASE_ITEMS = {
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒3000支金豆得1次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒5000支金豆得1次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒8000支金豆得2次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒2.5万支金豆得3次机会"},
+            {"AntOrchard", "OrchardChouChouLeTaskList", "攒3.5万支金豆得3次机会"},
+            {"AntOrchard", "AntOrchardTaskList", "今天吃点啥？逛逛闪购"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛菜鸟领好礼"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛玩赚支付宝"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛淘金币"},
+            {"AntOrchard", "AntOrchardTaskList", "逛一逛闲鱼"},
+            {"AntFarm", "AntKitchenTaskList", "王者征途完成10个任务"},
+            {"AntFarm", "AntFarmDoFarmTaskList", "逛我的快递包裹游历"},
+            {"AntStall", "AntStallTaskList", "逛羊舍喂小羊"},
+            {"AntStall", "AntStallTaskList", "去快手逛一逛"},
+            {"AntStall", "AntStallTaskList", "去一淘APP逛逛"},
+            {"AntOcean", "AntOceanFishBlackList", "逛支付宝回收"}
+    };
+
+    /** 第二版迁移：释放曾被 taskType 含 huishou 字样误判重新永久拉黑的纯浏览项 */
+    private static final String[][] MIS_BLACKLIST_RELEASE_V2_ITEMS = {
+            {"AntOcean", "AntOceanFishBlackList", "逛支付宝回收"}
+    };
+    /**
+     * 一次性释放历史误拉黑的可自动任务：通过 ConfigV2/SelectModelField 自身 API 移除，成功后落独立标记文件。
+     * <p>只迁移一次，之后用户手动再拉黑完全有效；同时清掉对应自动拉黑记录，避免残留 blackDay=-1 记录。
+     */
+    public static void releaseMisBlacklistedTasksOnce() {
+        runMisBlackListRelease("blacklist_misrelease_v1.done", MIS_BLACKLIST_RELEASE_ITEMS);
+        runMisBlackListRelease("blacklist_misrelease_v2.done", MIS_BLACKLIST_RELEASE_V2_ITEMS);
+    }
+
+    private static void runMisBlackListRelease(String markerName, String[][] items) {
+        try {
+            String uid = UserIdMap.getCurrentUid();
+            if (uid == null || uid.trim().isEmpty()) {
+                return;
+            }
+            java.io.File marker = new java.io.File(FileUtil.MAIN_DIRECTORY_FILE, markerName);
+            if (marker.exists()) {
+                return;
+            }
+            AutoBlackListMap.load();
+            boolean configChanged = false;
+            boolean autoChanged = false;
+            for (String[] row : items) {
+                String module = row[0], listField = row[1], item = row[2];
+                SelectModelField field = findTaskListField(module, listField);
+                if (field != null && field.getValue() != null && field.getValue().contains(item)) {
+                    field.remove(item);
+                    configChanged = true;
+                    Log.record("黑名单治理🧹释放误拉黑任务[" + item + "]重新交给自动流程");
+                }
+                String abKey = autoBlackKey(module, listField, item);
+                if (AutoBlackListMap.get(abKey) != null) {
+                    AutoBlackListMap.remove(abKey);
+                    autoChanged = true;
+                }
+            }
+            boolean configSaved = !configChanged || ConfigV2.save(uid, false);
+            if (autoChanged) {
+                AutoBlackListMap.save();
+            }
+            if (configSaved) {
+                FileUtil.write2File("1", marker);
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "runMisBlackListRelease err:", t);
+        }
+    }
+
     /**
      * 该任务是否已在自动拉黑记录中（观察期 / 已拉黑 / 已解禁待重试 / 永久拉黑）。
      * <p>供各模块把"技术性不可自动化"的默认项作为**一次性种子**写入：

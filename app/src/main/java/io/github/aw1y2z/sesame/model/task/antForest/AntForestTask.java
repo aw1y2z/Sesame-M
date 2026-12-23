@@ -412,7 +412,7 @@ final class AntForestTask {
     private static final YouthForestRoute[] YOUTH_FOREST_ROUTES = {
             new YouthForestRoute("DNHZ_SL_college", "DNHZ_SL_college", "DAXUESHENG_SJK", "双击卡"),
             new YouthForestRoute("DXS_BHZ", "202212TJBRW", "NENGLIANGZHAO_20230807", "能量罩"),
-            new YouthForestRoute("DXS_JSQ", "202212TJBRW", "JIAOSUQI_20230808", "加速器"),
+            new YouthForestRoute("DXS_JSQ", "202212TJBRW", "JIASUQI_20230808", "加速器"),
     };
 
     static void queryVitalityYouthTaskList() {

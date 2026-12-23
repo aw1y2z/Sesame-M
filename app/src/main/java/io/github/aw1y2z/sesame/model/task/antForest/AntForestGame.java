@@ -47,15 +47,14 @@ public final class AntForestGame {
     private static final int ENERGY_RAIN_CARD_OR_GRANT = 70;
     private static final int ENERGY_RAIN_BY_GAME = 50;
 
-    /** 救援队上报后等待游戏局额度下发：服务端异步推进，轮询几轮 */
-    private static final long ENERGY_RAIN_GRANT_INTERVAL_MS = 3000L;
-    private static final int ENERGY_RAIN_GRANT_ROUNDS = 3;
+    /** 等待 50g 游戏局额度下发的轮询轮数：单次间隔随机 6~12 秒，拉长间隔后仍保留足够下发窗口 */
+    private static final int ENERGY_RAIN_GRANT_ROUNDS = 6;
 
     /** 一轮最多开几局：五来源各一次，余一局防受赠叠加 */
     private static final int ENERGY_RAIN_MAX_ROUNDS_PER_RUN = 6;
 
     /**
-     * 救援队当日标记：上报（含 4 次外网直连）只做一次。
+     * 救援队当日标记：外网动作上报每天只发一轮。
      * <p>与 {@code EnergyRain::PlayGame}（已拿到满额一局）语义不同。上报成功即置位：
      * 状态推进是异步的，没确认也必须置位，否则每轮重发外网请求。
      */
@@ -64,8 +63,7 @@ public final class AntForestGame {
     /** 任务项已从列表移除：表示已完成，勿当失败重试 */
     private static final String SLJYD_MISSING = "MISSING";
 
-    /** 救援队上报后的状态回读轮询：只作旁证，命中非待办即返回 */
-    private static final long SLJYD_PROBE_INTERVAL_MS = 2000L;
+    /** 旁证只读回读次数：只查列表不发请求，命中非待办即提前退出 */
     private static final int SLJYD_PROBE_ROUNDS = 2;
 
     /** 「未取到任务状态」一天只提示一次：重试照旧，但不每轮重复打同一条 */
@@ -203,8 +201,14 @@ public final class AntForestGame {
             for (int i = 0; i < bubbleEnergyList.length(); i++) {
                 sum += bubbleEnergyList.getInt(i);
             }
-            // 结算参数无点击轨迹，时长是唯一能体现不是机器的特征，故随机化
-            TimeUtil.sleep(5000L + (long) (Math.random() * 5000L));
+            // 50g 局需对齐官方「准备倒计时 + playtime」时长；其余局已验证不弹风控，保持原随机节奏
+            if (sum == ENERGY_RAIN_BY_GAME) {
+                TimeUtil.sleep(jo.getJSONObject("difficultyInfo").optInt("playtime", 15) * 1000L
+                        + randomRangeMs(2_000L, 3_000L));
+            } else {
+                // 结算参数无点击轨迹，时长是唯一能体现不是机器的特征，故随机化
+                TimeUtil.sleep(5000L + (long) (Math.random() * 5000L));
+            }
             jo = new JSONObject(AntForestRpcCall.energyRainSettlement(sum, token));
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return -1;
@@ -337,16 +341,16 @@ public final class AntForestGame {
             // SLJYD_FLAG 只挡重复上报，不挡「把已下发的额度开掉」
             if (!Status.hasFlagToday(SLJYD_FLAG)) {
                 checkAndDoEndGameTask();
-                TimeUtil.sleep(4000);
+                TimeUtil.sleep(randomRangeMs(10_000L, 8_000L));
             }
-            // 额度异步下发，轮询等它出现；没等到也不打标记，下一轮再来
+            // 额度异步下发，按随机间隔轮询；没等到也不打标记，下一轮再来
             for (int round = 0; round < ENERGY_RAIN_GRANT_ROUNDS; round++) {
                 JSONObject jo = new JSONObject(AntForestRpcCall.queryEnergyRainHome());
                 if (MessageUtil.checkResultCode(TAG, jo) && jo.getBoolean("canPlayToday")) {
                     drainEnergyRainQuota();
                     return;
                 }
-                TimeUtil.sleep(ENERGY_RAIN_GRANT_INTERVAL_MS);
+                TimeUtil.sleep(randomRangeMs(6_000L, 6_000L));
             }
             Log.record("能量雨🌧️游戏局额度未下发#下次运行重试");
         } catch (Throwable th) {
@@ -372,6 +376,10 @@ public final class AntForestGame {
         } catch (Throwable th) {
             Log.err(TAG, "drainEnergyRainQuota err:", th);
         }
+    }
+
+    private static long randomRangeMs(long minMs, long spanMs) {
+        return minMs + (long) (Math.random() * spanMs);
     }
 
     /**
@@ -463,11 +471,11 @@ public final class AntForestGame {
                     || "NOT_TRIGGER".equals(sljydStatus);
 
             if (shouldReport) {
-                // 每发一次就回读一次状态：达成所需次数协议未给出，以真实推进为准、不按固定次数硬发。
-                // 必须同步——异步版会让回读抢在请求之前，读到旧状态。
+                // 刚接入任务先留出小游戏加载启动时间；每次动作上报后拉长随机间隔再回读，避免短时间连刷动作与高频查列表
+                TimeUtil.sleep(needInit ? randomRangeMs(8_000L, 7_000L) : randomRangeMs(3_000L, 3_000L));
                 final String[] after = {sljydStatus};
                 int successes = GameTask.Forest_sljyd.reportSync("森林救援队", 1, null, () -> {
-                    TimeUtil.sleep(SLJYD_PROBE_INTERVAL_MS);
+                    TimeUtil.sleep(randomRangeMs(12_000L, 8_000L));
                     after[0] = queryEnergyRainSljydStatus();
                     return isSljydDone(after[0]);
                 });
@@ -481,9 +489,9 @@ public final class AntForestGame {
                 if (isSljydDone(after[0])) {
                     Log.record("森林救援队🐱已完成[" + successes + "次上报](状态:" + after[0] + ")");
                 } else {
-                    // 未推进时继续轮询几轮作旁证，不额外发请求
+                    // 未推进时只读回读几轮作旁证，不额外发请求
                     for (int round = 0; round < SLJYD_PROBE_ROUNDS; round++) {
-                        TimeUtil.sleep(SLJYD_PROBE_INTERVAL_MS);
+                        TimeUtil.sleep(randomRangeMs(3_000L, 2_000L));
                         after[0] = queryEnergyRainSljydStatus();
                         if (isSljydDone(after[0])) {
                             break;
@@ -592,6 +600,40 @@ public final class AntForestGame {
                 }
             }
 
+            // 3. 「限时玩游戏得N次机会」类任务：完成条件是游戏侧上报，
+            //    报文在 taskBaseInfo.bizInfo（字符串）里，含 targetUrl(appId) 与 desc(游戏名+要求)
+            try {
+                JSONArray taskInfoList = jo.optJSONArray("taskInfoList");
+                for (int i = 0; taskInfoList != null && i < taskInfoList.length(); i++) {
+                    JSONObject task = taskInfoList.optJSONObject(i);
+                    if (task == null || !"TODO".equals(task.optString("taskStatus"))) {
+                        continue;
+                    }
+                    JSONObject base = task.optJSONObject("taskBaseInfo");
+                    String biz = base == null ? "" : base.optString("bizInfo");
+                    if (biz.isEmpty()) {
+                        continue;
+                    }
+                    JSONObject bi = new JSONObject(biz);
+                    String title = bi.optString("title");
+                    String desc = bi.optString("desc");
+                    String targetUrl = bi.optString("targetUrl");
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("appId=(\\d+)").matcher(targetUrl);
+                    if (!m.find()) {
+                        continue;
+                    }
+                    Log.i(TAG, "森林乐园🎮[" + title + "]#" + desc);
+                    if (GameTask.handleTargetUrlTask(targetUrl, "lianyun_senlin_leyuan",
+                            base == null ? title : base.optString("taskType", title), desc, null)
+                            != GameTask.GameReportOutcome.NOT_GAME) {
+                        Log.forest("森林乐园✅[" + title + "]已上报");
+                    }
+                }
+            } catch (Throwable t) {
+                Log.record("森林乐园⚠️限时游戏任务处理失败:" + t.getMessage());
+            }
+
         } catch (CancellationException e) {
             throw e;
         } catch (Throwable t) {
@@ -666,10 +708,6 @@ public final class AntForestGame {
                     String awardKey = "forest::optionalplay::award::" + sceneCode + "/" + taskType
                             + "#" + rightsTimes;
 
-                    // 黑名单任务跳过
-                    if (blackList != null && blackList.contains(title)) {
-                        continue;
-                    }
                     // 底线：交易/支付/充值类一律不申报、一次即永久拉黑，绝不伪造。
                     // 必须同时查 groupId：充值类的 taskType 常无关键词，判据在 groupId（cz=充值）
                     if (TaskAlternative.isTransactionTask(taskType)
@@ -711,11 +749,69 @@ public final class AntForestGame {
 
                     // 待完成 / 多阶段未满：上报完成
                     if (TaskStatus.TODO.name().equals(taskStatus) || rightsTimes < rightsTimesLimit) {
+                        // 黑名单只拦截「尝试上报」，不拦截上方已完成任务的领奖
+                        if (blackList != null && blackList.contains(title)) {
+                            continue;
+                        }
                         if (!attempted.add(attemptKey)) {
                             continue;
                         }
                         String label = rightsTimesLimit > 1
                                 ? title + "(" + (rightsTimes + 1) + "/" + rightsTimesLimit + ")" : title;
+                        // 游戏类任务：统一游戏上报入口（厂商协议 + 游戏行为兜底），不走 doFarmTask 伪申报
+                        // 多圈浮球浏览（multiStageVisitFloatBallParams 多档时长 / LIULAN_GROUP）：一档一结并领档
+                        org.json.JSONArray stages = task.optJSONArray("multiStageVisitFloatBallParams");
+                        if ((stages != null && stages.length() > 0) || "LIULAN_GROUP".equals(groupId)) {
+                            int gotBefore = task.optInt("alreadyReceiveAwardCount", 0);
+                            GameTask.MultiStageResult ms = GameTask.runMultiStageTask(
+                                    () -> probeForestOptionalItem(sceneCode, taskType),
+                                    () -> AntForestRpcCall.finishTask(sceneCode, taskType),
+                                    () -> {
+                                        try {
+                                            JSONObject cur = probeForestOptionalItem(sceneCode, taskType);
+                                            String src = cur != null
+                                                    ? cur.optString("source", "ch_appcenter__chsub_9patch")
+                                                    : "ch_appcenter__chsub_9patch";
+                                            JSONObject awardJo = new JSONObject(AntForestRpcCall
+                                                    .receiveTaskAwardopengreen(src, sceneCode, taskType));
+                                            return MessageUtil.checkSuccess(TAG, awardJo);
+                                        } catch (Throwable t) {
+                                            return false;
+                                        }
+                                    });
+                            JSONObject afterItem = probeForestOptionalItem(sceneCode, taskType);
+                            int gained = Math.max(0, (afterItem != null
+                                    ? afterItem.optInt("alreadyReceiveAwardCount", gotBefore) : gotBefore) - gotBefore);
+                            if (ms.finishedAll) {
+                                Status.flagToday(awardKey);
+                            }
+                            if (gained > 0) {
+                                Log.forest("森林乐园🎖️领取[" + title + "]奖励[" + gained + "g能量]");
+                                Statistics.addData(Statistics.DataType.COLLECTED, gained);
+                                AntForestV2.addTotalCollected(gained);
+                            }
+                            progressed = true;
+                            continue;
+                        }
+                        if (!isUnwrapAction(actionType)) {
+                            java.util.function.BooleanSupplier verifyDone =
+                                    () -> TaskAttemptPolicy.isDone(probeOptionalPlayStatus(sceneCode, taskType));
+                            GameTask.GameReportOutcome gameOutcome = GameTask.isCountDownGameTask(bizInfo)
+                                    ? GameTask.finishDurationTaskFast(
+                                            "forestOpt::" + sceneCode + "/" + taskType + "#" + rightsTimes,
+                                            verifyDone,
+                                            () -> AntForestRpcCall.finishTask(sceneCode, taskType))
+                                    : GameTask.handleTargetUrlTask(
+                                            bizInfo.optString("targetUrl", ""), "lianyun_senlin_leyuan",
+                                            taskType + "#" + rightsTimes, label, verifyDone);
+                            if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
+                                if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
+                                    Log.forest("森林乐园✅[" + label + "]已上报");
+                                    progressed = true;
+                                }
+                                continue;
+                            }
+                        }
                         // key 必须带轮次：多次任务每推进一档都是**新的**尝试，不带轮次会让第一档打上的
                         // 当日标记把后续档位全挡下、任务停在第一档。单次任务保持原 key，语义不变。
                         String policyKey = "forest::optionalplay::" + sceneCode + "/" + taskType
@@ -789,6 +885,24 @@ public final class AntForestGame {
      * 而非森林任务列表——两者的 sceneCode 会重叠（都是 ANTFOREST），跨列表匹配会恒匹配不到
      * 而被当成 {@code GONE}（已消失=已完成），把"做不了"误判成"已完成"。
      */
+    /** 森林乐园多档循环的列表探针：重拉 queryOptionalPlay 的 taskList 取该任务最新项，取不到返回 null。 */
+    private static JSONObject probeForestOptionalItem(String sceneCode, String taskType) {
+        try {
+            JSONObject jo = new JSONObject(AntForestRpcCall.queryOptionalPlay());
+            JSONObject playInfo = jo.optJSONObject("taskTriggerPlayInfo");
+            org.json.JSONArray list = playInfo == null ? null : playInfo.optJSONArray("taskList");
+            for (int i = 0; list != null && i < list.length(); i++) {
+                JSONObject t = list.optJSONObject(i);
+                if (t != null && taskType.equals(t.optString("taskType"))
+                        && sceneCode.equals(t.optString("sceneCode"))) {
+                    return t;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     private static TaskAttemptPolicy.ProbeResult probeOptionalPlayStatus(String sceneCode, String taskType) {
         // 任务数组嵌在 taskTriggerPlayInfo 内层
         return TaskAttemptPolicy.probeByNestedList(TAG, AntForestRpcCall::queryOptionalPlay,

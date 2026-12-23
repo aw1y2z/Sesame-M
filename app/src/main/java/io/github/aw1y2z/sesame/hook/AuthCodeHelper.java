@@ -13,11 +13,9 @@ public class AuthCodeHelper {
     private static final String TAG = "Oauth2AuthCodeHelper";
     private static ClassLoader classLoader;
 
-    /**
-     * 上一次失败的完整描述。宿主侧取授权码失败往往是**确定性**的（例如 facade 为 null），
-     * 每次请求都打完整堆栈会把运行日志淹没；只在失败描述变化时打堆栈，其余只记一行。
-     */
-    private static volatile String lastFailDesc;
+    /** 取码失败计数：只在前几次记录，避免日志被刷爆 */
+    private static final java.util.concurrent.atomic.AtomicInteger FAIL_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
     
     /**
      * 初始化 Oauth2AuthCodeHelper
@@ -27,14 +25,24 @@ public class AuthCodeHelper {
         classLoader = loader;
     }
     
-    /**
-     * 主动调用获取授权码
-     * 通过反射调用 Oauth2AuthCodeService.getAuthSkipResult 方法获取授权码
-     *
-     * @param appId 应用ID
-     * @return code，失败返回null
-     */
+    /** 优先读容器进程已取结果，本进程能取则取并共享，取不到则登记请求（主进程无 ariver 环境直取为 null，返回 null 时待下轮命中） */
     public static String getAuthCode(String appId) {
+        String cached = AuthCodeBridge.get(appId);
+        if (cached != null) {
+            return cached;
+        }
+        // 本进程能直接取则直接取；取不到才登记给容器进程取回
+        String direct = fetchDirect(appId);
+        if (direct != null) {
+            AuthCodeBridge.put(appId, direct);
+            return direct;
+        }
+        AuthCodeBridge.request(appId);
+        return null;
+    }
+
+    /** 本进程直接反射取码：仅 ariver 容器进程环境可成功，失败返回 null */
+    public static String fetchDirect(String appId) {
         try {
             if (classLoader == null) {
                 Log.error("Oauth2AuthCodeHelper 未初始化，请先调用 init 方法");
@@ -97,14 +105,9 @@ public class AuthCodeHelper {
             
             return null;
         } catch (Throwable e) {
-            // 返回 null 与「确实没有授权码」无法区分，必须留痕（原先被注释掉，等于失败无迹可查）；
-            // 但同一失败会随每次请求重复出现，故只在失败描述变化时打完整堆栈
-            String failDesc = String.valueOf(e);
-            if (!failDesc.equals(lastFailDesc)) {
-                lastFailDesc = failDesc;
-                Log.printStackTrace(TAG + " 主动调用获取授权码失败", e);
-            } else {
-                Log.error(TAG + " 主动调用获取授权码失败: " + failDesc);
+            // 持续失败的 appId 只记前 3 次异常，避免刷爆日志
+            if (FAIL_COUNT.incrementAndGet() <= 3) {
+                Log.printStackTrace(TAG + " 获取授权码失败", e);
             }
             return null;
         }

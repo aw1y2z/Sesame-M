@@ -7,6 +7,7 @@ import io.github.aw1y2z.sesame.entity.AlipayAntFarmDrawMachineTaskList;
 import io.github.aw1y2z.sesame.entity.AlipayAntKitchenTaskList;
 import io.github.aw1y2z.sesame.entity.GameCenterMallItem;
 import io.github.aw1y2z.sesame.model.task.antGame.GameTask;
+import io.github.aw1y2z.sesame.util.GameEventReporter;
 import io.github.aw1y2z.sesame.util.idMap.AntFarmDoFarmTaskListMap;
 import io.github.aw1y2z.sesame.util.idMap.AntFarmDrawMachineTaskListMap;
 import io.github.aw1y2z.sesame.util.idMap.GameCenterMallItemMap;
@@ -207,7 +208,7 @@ public class AntFarm extends ModelTask {
     private SelectModelField getFeedList;
     private BooleanModelField family;
     private SelectModelField familyOptions;
-    private SelectModelField notInviteList; // 新增：不邀请列表
+    private SelectModelField notInviteList;
 
     @Override
     public ModelFields getFields() {
@@ -423,7 +424,6 @@ public class AntFarm extends ModelTask {
             if (kitchen.getValue()) {
                 collectDailyFoodMaterial(ownerUserId);
                 collectDailyLimitedFoodMaterial();
-                // 新增：判断小鸡是否在睡觉，如果在睡觉则跳过厨房操作
                 if (AnimalFeedStatus.SLEEPY.name().equals(ownerAnimal.animalFeedStatus)) {
                     Log.record("小鸡正在睡觉🛌，跳过小鸡厨房👨🏻‍🍳制作");
                 } else {
@@ -2036,19 +2036,56 @@ public class AntFarm extends ModelTask {
             String title = task.getString("title");
             String bizKey = task.getString("bizKey");
             String taskId = task.optString("taskId");
-            // 诊断：多阶段游戏任务的 bizKey 仅在运行时由服务端下发，App 未写死中文名，
-            // 单独打印 title 便于定位具体是哪个小游戏（命中 1009 风控前也能看到）
-            if (bizKey.contains("multistage_gametask")) {
-                Log.record("庄园多阶段游戏任务🎮[" + title + "]#bizKey=" + bizKey);
-            }
             if (bizKey.contains("HEART_DONAT") || bizKey.equals("BAIDUJS_202512")) {
                 return false;
             }
-            // 按稳定 taskId 分派（2026-09-22 抓包实测）：
-            //   视频任务 taskId="VIDEO_TASK"、答题任务 taskId="ANSWER"
-            // 注意视频任务的标题实际是「看庄园小视频」——原先写的是 equals("庄园小视频")，
-            // 少一个"看"字，导致这两类任务**从来没有走对过接口**（一直落到通用 doFarmTask 分支）
-            if ("VIDEO_TASK".equals(taskId)) {
+            // 庄园多阶段浮球（MINI_GAME_MULTI_STAGE_VISIT_FLOAT_BALL）：按档位 finishTask + 领档循环，不走厂商动作码
+            if (task.optString("taskPlayType", "").contains("MULTI_STAGE")) {
+                String foodSc = "ANTFARM_FOOD_TASK";
+                JSONObject dc = task.optJSONObject("deliveryControlItem");
+                java.util.regex.Matcher sm = java.util.regex.Pattern.compile("sceneCode:([^~]+)")
+                        .matcher(dc == null ? "" : dc.optString("iepTaskTracer", ""));
+                if (sm.find()) {
+                    foodSc = sm.group(1);
+                }
+                final String msSc = foodSc;
+                int beforeRights = task.optInt("rightsTimes", 0);
+                GameTask.MultiStageResult ms = GameTask.runMultiStageTask(
+                        () -> probeFarmTaskItem(taskId),
+                        () -> AntFarmRpcCall.finishTask(bizKey, msSc),
+                        () -> {
+                            JSONObject cur = probeFarmTaskItem(taskId);
+                            return cur != null && Boolean.TRUE.equals(receiveFarmTaskAward(cur));
+                        });
+                return ms.finishedAll || ms.rightsTimes > beforeRights;
+            }
+            // 游戏任务走厂商动作/游戏行为上报，不落 doFarmTask 伪申报（会触发 1009 风控）
+            String targetUrl = task.optString("targetUrl", "");
+            int rightsTimes = task.optInt("rightsTimes", 0);
+            int rightsLimit = task.optInt("rightsTimesLimit", 1);
+            String gameKey = bizKey + (rightsLimit > 1 ? "#" + rightsTimes : "");
+            String hint = GameTask.buildTaskHint(title, task);
+            // 纯浏览/llrw 任务跳过游戏上报与游戏行为兜底，直接走下方本家 doFarmTask 申报
+            boolean pureBrowse = GameTask.isPureBrowseTask(title, hint) || GameTask.isLlrwBrowseKey(bizKey, taskId);
+            GameTask.GameReportOutcome gameOutcome = pureBrowse ? GameTask.GameReportOutcome.NOT_GAME
+                    : GameTask.handleTargetUrlTask(targetUrl, "zhuangyuan",
+                            gameKey, title, hint,
+                            () -> TaskAttemptPolicy.isDone(probeFarmStatus(bizKey)));
+            if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
+                isDoTask = gameOutcome == GameTask.GameReportOutcome.COMPLETED;
+            } else if (!pureBrowse && ("Game".equals(task.optString("categorizationSecondLevel"))
+                    || task.optString("taskPlayType", "").startsWith("MINI_GAME")
+                    || bizKey.contains("multistage_gametask"))) {
+                String bfFlag = "GameFarmBehavior::" + bizKey;
+                if (!Boolean.TRUE.equals(Status.hasFlagToday(bfFlag))) {
+                    Status.flagToday(bfFlag);
+                    String appId = GameTask.extractGameAppId(targetUrl);
+                    if (appId != null && appId.length() >= 12) {
+                        GameEventReporter.reportPlayBehavior(appId, "zhuangyuan");
+                    }
+                }
+                return false;
+            } else if ("VIDEO_TASK".equals(taskId)) {
                 // 视频任务：普通申报接口做不了，必须把"观看行为"伪造出来（见 doVideoTask）。
                 // 完成判定以任务列表为准（探针复核），响应不可信。
                 // 由 TaskAttemptPolicy 管节流与失败分类：同一天同一任务只伪造一次，失败不再每轮白等 15 秒
@@ -2078,6 +2115,16 @@ public class AntFarm extends ModelTask {
             Log.err(TAG, "doFarmTask err:", t);
         }
         return isDoTask;
+    }
+
+    /** 庄园多阶段任务列表探针：每次重拉列表取本任务最新项（含最新 taskStatus/rightsTimes），供多档循环判状态。 */
+    private static JSONObject probeFarmTaskItem(String taskId) {
+        try {
+            JSONObject jo = new JSONObject(AntFarmRpcCall.listFarmTask());
+            return GameTask.findInArray(jo.optJSONArray("farmTaskList"), "taskId", taskId);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private Boolean receiveFarmTaskAward(JSONObject task) {
@@ -2978,6 +3025,26 @@ public class AntFarm extends ModelTask {
                         }
                         String label = rightsTimesLimit > 1
                                 ? title + "(" + (rightsTimes + 1) + "/" + rightsTimesLimit + ")" : title;
+                        // 游戏类任务：统一游戏上报入口（厂商协议 + 游戏行为兜底），不走 doFarmTask 伪申报
+                        if (!isUnwrapAction(actionType)) {
+                            java.util.function.BooleanSupplier verifyDone =
+                                    () -> TaskAttemptPolicy.isDone(probeOptionalPlayStatus(sceneCode, taskType));
+                            GameTask.GameReportOutcome gameOutcome = GameTask.isCountDownGameTask(bizInfo)
+                                    ? GameTask.finishDurationTaskFast(
+                                            "farmOpt::" + sceneCode + "/" + taskType + "#" + rightsTimes,
+                                            verifyDone,
+                                            () -> AntFarmRpcCall.finishTask(taskType, sceneCode))
+                                    : GameTask.handleTargetUrlTask(
+                                            bizInfo.optString("targetUrl", ""), "zhuangyuan",
+                                            taskType + "#" + rightsTimes, label, verifyDone);
+                            if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
+                                if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
+                                    Log.farm("小鸡乐园✅[" + label + "]已上报");
+                                    progressed = true;
+                                }
+                                continue;
+                            }
+                        }
                         // key 必须带轮次：多次任务每推进一档都是**新的**尝试，不带轮次会让第一档打上的
                         // 当日标记把后续档位全挡下、任务停在第一档。单次任务保持原 key，语义不变。
                         String policyKey = "farm::optionalplay::" + sceneCode + "/" + taskType
