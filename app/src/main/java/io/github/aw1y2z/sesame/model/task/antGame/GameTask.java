@@ -384,6 +384,39 @@ public final class GameTask {
                 java.util.List.of(action));
     }
 
+    /** 单次厂商动作码上报（不循环、不自动换候选）：供需要按服务端进度回读控速的场景逐次调用 */
+    public static boolean reportSingleAction(GameTask game, String channel, String action) {
+        if (game == null || action == null || action.isEmpty()) {
+            return false;
+        }
+        String ch = channel != null && !channel.isEmpty() ? channel : game.getChannel();
+        try {
+            if ("aslk2018".equals(game.getSdk())) {
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    if (game.cachedToken == null || game.cachedToken.isEmpty()) {
+                        game.cachedToken = game.ensureToken();
+                    }
+                    if (game.cachedToken == null || game.cachedToken.isEmpty()) {
+                        return false;
+                    }
+                    if (game.executeSingleReport(game.getTitle(), 1, 1, ch, action, true)) {
+                        return true;
+                    }
+                    // 仅鉴权失败时 executeSingleReport 会清空 token，非鉴权失败不重登
+                    if (game.cachedToken != null) {
+                        return false;
+                    }
+                }
+                return false;
+            }
+            GameVendorReporter.Result r = GameVendorReporter.reportOnce(game, ch, action, () -> true);
+            return r != null && r.success;
+        } catch (Throwable t) {
+            Log.err(TAG, "reportSingleAction err:", t);
+            return false;
+        }
+    }
+
     /** 运行时登记一个游戏，并写入可写缓存（自动识别成功后调用，下次启动直接命中） */
     public static void register(GameTask task) {
         if (task == null || task.appId == null || task.appId.isEmpty()) {

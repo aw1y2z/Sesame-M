@@ -27,6 +27,17 @@ public final class GameEventReporter {
      * sceneId 对应启动 query.channel（写 SCENE_ID）；chInfo 写 CH_INFO 与时长 source，空时回退 sceneId。
      */
     public static void reportPlayBehavior(String appId, String sceneId, String chInfo) {
+        reportPlayBehaviorInternal(appId, sceneId, chInfo, "", "2.1.95", "2.2.17", 3000L);
+    }
+
+    /** 战令动作上报前置会话：引擎与包版本须对齐客户端序列，否则厂商动作卡末格不计完成 */
+    public static void reportScenePlaySession(String appId, String sceneId, String chInfo, String gameVersion) {
+        reportPlayBehaviorInternal(appId, sceneId, chInfo, gameVersion, "2.2.19", "2.2.19", 30000L);
+    }
+
+    private static void reportPlayBehaviorInternal(String appId, String sceneId, String chInfo,
+                                                   String gameVersion, String actionEngineVer,
+                                                   String eventEngineVer, long playElapsed) {
         if (appId == null || appId.isEmpty()) {
             return;
         }
@@ -36,20 +47,20 @@ public final class GameEventReporter {
             JSONObject body = new JSONObject();
             body.put("actionCode", "enterGame");
             body.put("gameId", appId);
-            body.put("paladinxVersion", "2.1.95");
+            body.put("paladinxVersion", actionEngineVer);
             body.put("source", "gameFramework");
             rpc("com.alipay.gamecenteruprod.biz.rpc.v3.submitUserAction", body.toString());
-            reportGameEvent(appId, scene, ch, "GAME_FIRST_FRAME", 0, "paladinx_auto");
-            reportGameEvent(appId, scene, ch, "loading_completed", 0, "my.reportLoadingCompleted");
-            reportGameEvent(appId, scene, ch, "game_character_created", 0, "my.reportGameCharacterCreated");
+            reportGameEvent(appId, scene, ch, "GAME_FIRST_FRAME", 0, "paladinx_auto", gameVersion, eventEngineVer);
+            reportGameEvent(appId, scene, ch, "loading_completed", 0, "my.reportLoadingCompleted", gameVersion, eventEngineVer);
+            reportGameEvent(appId, scene, ch, "game_character_created", 0, "my.reportGameCharacterCreated", gameVersion, eventEngineVer);
             JSONObject dur = new JSONObject();
             dur.put("gameAppId", appId);
             dur.put("playTime", 30);
             dur.put("source", ch);
             dur.put("statisticTag", "");
             rpc("com.alipay.gamecenteruprod.biz.rpc.v3.submitUserPlayDurationAction", dur.toString());
-            reportGameEvent(appId, scene, ch, "game_play", 3000L, "my.reportGamePlay");
-            reportGameEvent(appId, scene, ch, "authorized", 0, "my.reportAuthorized");
+            reportGameEvent(appId, scene, ch, "game_play", playElapsed, "my.reportGamePlay", gameVersion, eventEngineVer);
+            reportGameEvent(appId, scene, ch, "authorized", 0, "my.reportAuthorized", gameVersion, eventEngineVer);
         } catch (Throwable t) {
             Log.i("游戏行为⚠️游戏中心上报异常:" + t);
         }
@@ -61,15 +72,15 @@ public final class GameEventReporter {
     }
 
     private static void reportGameEvent(String appId, String scene, String chInfo, String eventId,
-                                        long elapsed, String source) {
+                                        long elapsed, String source, String gameVersion, String engineVer) {
         try {
             JSONObject attrs = new JSONObject();
             attrs.put("CPS_ID", "unknown");
             attrs.put("SCENE_ID", scene);
             attrs.put("CH_INFO", chInfo);
-            attrs.put("PALADINX_VERSION", "2.2.17");
+            attrs.put("PALADINX_VERSION", engineVer);
             attrs.put("PLAY_SCENE", "NORMAL");
-            attrs.put("GAME_VERSION", "");
+            attrs.put("GAME_VERSION", gameVersion == null ? "" : gameVersion);
             if ("GAME_FIRST_FRAME".equals(eventId)) {
                 attrs.put("ALIVE_ENTER", "0");
             }
