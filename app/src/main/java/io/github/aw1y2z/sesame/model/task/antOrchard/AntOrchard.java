@@ -70,6 +70,7 @@ public class AntOrchard extends ModelTask {
     private BooleanModelField assistFriend;
     private SelectModelField assistFriendList;
     private BooleanModelField orchardChouChouLe;
+    private BooleanModelField supportAgriScratch;
     private BooleanModelField AutoOrchardChouChouLeTaskList;
     private SelectModelField OrchardChouChouLeTaskList;
     private static int fertilizerProgress = 0;
@@ -127,6 +128,7 @@ public class AntOrchard extends ModelTask {
         modelFields.addField(orchardChouChouLe = new BooleanModelField("orchardChouChouLe", "抽抽乐(阿肥寻宝记)", false));
         modelFields.addField(AutoOrchardChouChouLeTaskList = new BooleanModelField("AutoOrchardChouChouLeTaskList", "抽抽乐任务 | 自动黑名单", true).setDependsOn("orchardChouChouLe"));
         modelFields.addField(OrchardChouChouLeTaskList = new SelectModelField("OrchardChouChouLeTaskList", "抽抽乐任务 | 黑名单列表", new LinkedHashSet<>(), AlipayOrchardChouChouLeTaskList::getList).setDependsOn("AutoOrchardChouChouLeTaskList"));
+        modelFields.addField(supportAgriScratch = new BooleanModelField("supportAgriScratch", "助农刮刮卡 | 自动刮卡与领奖", false));
         return modelFields;
     }
 
@@ -176,6 +178,11 @@ public class AntOrchard extends ModelTask {
             // 农场抽抽乐
             if (orchardChouChouLe.getValue()) {
                 orchardChouChouLe();
+            }
+
+            // 助农刮刮卡（独立开关）
+            if (supportAgriScratch.getValue()) {
+                handleSupportAgriScratch();
             }
 
             // 完成游戏时长任务: 极速模拟游玩悬浮球游戏领肥料
@@ -1012,6 +1019,220 @@ public class AntOrchard extends ModelTask {
             }
         } catch (Throwable t) {
             Log.err(TAG, "handleTaoBaoData err:", t);
+        }
+    }
+
+    /**
+     * 助农刮刮卡：活动内每施肥5次自动送1张刮刮卡（每日获取上限服务端控制），活动结束未刮清零。
+     * 独立开关控制：先领已达标的累计施肥成就，再按官方每批最多5张的批量接口刮掉存量卡；
+     * 卡券/实物权益只进账户或邮箱，绝不在模块内自动下单购买。
+     */
+    private void handleSupportAgriScratch() {
+        try {
+            JSONObject lazyJo = parseJsonQuiet(AntOrchardRpcCall.orchardLazyIndex());
+            String lazyPeriod = "";
+            if (lazyJo != null && MessageUtil.checkSuccess(TAG, lazyJo)) {
+                JSONObject lazySa = lazyJo.optJSONObject("supportAgriInfo");
+                JSONObject lazyAct = lazySa != null ? lazySa.optJSONObject("activity") : null;
+                if (lazyAct != null) {
+                    lazyPeriod = lazyAct.optString("periodId", "");
+                }
+            }
+            JSONObject detail = querySupportAgriDetail(lazyPeriod);
+            if (detail == null) {
+                return;
+            }
+            JSONObject activity = detail.optJSONObject("activity");
+            if (activity == null) {
+                return;
+            }
+            String periodId = activity.optString("periodId", "");
+            String drawActivityId = activity.optString("drawActivityId", "");
+            String drawScene = activity.optString("drawScene", "");
+            long claimEnd = activity.optLong("claimEndTime", 0L);
+            if (claimEnd > 0 && System.currentTimeMillis() > claimEnd) {
+                Log.i(TAG, "助农刮刮卡本期已过领取截止时间，跳过");
+                return;
+            }
+            if (periodId.isEmpty()) {
+                return;
+            }
+
+            // 1. 累计施肥成就：仅领服务端标记 claimable 的阶段，并以回读状态确认
+            JSONObject personal = detail.optJSONObject("personal");
+            JSONArray stages = personal != null ? personal.optJSONArray("stages") : null;
+            for (int i = 0; stages != null && i < stages.length(); i++) {
+                JSONObject st = stages.optJSONObject(i);
+                if (st == null || !st.optBoolean("claimable", false)) {
+                    continue;
+                }
+                String stageId = st.optString("stageId", "");
+                if (stageId.isEmpty()) {
+                    continue;
+                }
+                JSONObject badge = st.optJSONObject("badge");
+                JSONObject bdInfo = badge != null ? badge.optJSONObject("badgeDisplayInfo") : null;
+                String stageName = bdInfo != null ? bdInfo.optString("medalName", "") : "";
+                if (stageName.isEmpty()) {
+                    stageName = "助农成就";
+                }
+                StringBuilder rw = new StringBuilder();
+                JSONArray prizes = st.optJSONArray("prizes");
+                for (int k = 0; prizes != null && k < prizes.length(); k++) {
+                    JSONObject pz = prizes.optJSONObject(k);
+                    if (pz == null) {
+                        continue;
+                    }
+                    JSONObject pdi = pz.optJSONObject("prizeDisplayInfo");
+                    String pn = pdi != null ? pdi.optString("name", "") : "";
+                    if (pn.isEmpty() && pz.optInt("amount", 0) > 0) {
+                        pn = pz.optInt("amount", 0) + "g肥料";
+                    }
+                    if (!pn.isEmpty()) {
+                        if (rw.length() > 0) {
+                            rw.append("、");
+                        }
+                        rw.append(pn);
+                    }
+                }
+                String rewardText = rw.toString();
+                JSONObject claimJo = parseJsonQuiet(AntOrchardRpcCall.claimSupportAgriReward(periodId, stageId));
+                TimeUtil.sleep(900);
+
+                JSONObject afterDetail = querySupportAgriDetail(periodId);
+                boolean confirmed = false;
+                if (afterDetail != null) {
+                    detail = afterDetail;
+                    JSONObject ap = afterDetail.optJSONObject("personal");
+                    JSONArray as = ap != null ? ap.optJSONArray("stages") : null;
+                    for (int j = 0; as != null && j < as.length(); j++) {
+                        JSONObject s2 = as.optJSONObject(j);
+                        if (s2 != null && stageId.equals(s2.optString("stageId")) && !s2.optBoolean("claimable", false)) {
+                            confirmed = true;
+                            break;
+                        }
+                    }
+                } else {
+                    confirmed = claimJo != null && MessageUtil.checkSuccess(TAG, claimJo);
+                }
+                if (confirmed) {
+                    Log.farm("助农刮刮卡🎖️领取[" + stageName + "]"
+                            + (rewardText.isEmpty() ? "获得奖励" : "获得[" + rewardText + "]"));
+                } else {
+                    Log.farm("助农刮刮卡⚠️未完成领取[" + stageName + "]，本次未确认到账");
+                }
+            }
+
+            // 2. 刮刮卡：先同步抽奖资产再批量刮（每批最多5张与官方一键连刮一致），以回读剩余张数核对实刮数量
+            String status = activity.optString("status", "");
+            personal = detail.optJSONObject("personal");
+            int remain = personal != null ? personal.optInt("availableDrawTimes", 0) : 0;
+            boolean canDrawPhase = "COUNTING".equals(status) || "ENDING".equals(status);
+            if (!canDrawPhase || remain <= 0 || drawActivityId.isEmpty() || drawScene.isEmpty()) {
+                if (remain > 0) {
+                    Log.i(TAG, "助农刮刮卡当前阶段[" + status + "]不可刮，剩[" + remain + "]张留待后续");
+                }
+                return;
+            }
+            JSONObject enterJo = parseJsonQuiet(AntOrchardRpcCall.enterSupportAgriDraw(drawActivityId, drawScene));
+            if (enterJo != null && enterJo.has("drawAsset")) {
+                JSONObject asset = enterJo.optJSONObject("drawAsset");
+                if (asset != null && asset.optInt("blance", -1) >= 0) {
+                    remain = asset.optInt("blance", remain);
+                }
+            }
+            final int startRemain = remain;
+            long totalManure = 0;
+            int otherPrizeCount = 0;
+            int failStreak = 0;
+            int guard = 0;
+            final int maxBatch = Math.min(120, startRemain / 5 + 20);
+            while (remain > 0 && guard++ < maxBatch) {
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                int times = Math.min(remain, 5);
+                JSONObject bJo = parseJsonQuiet(AntOrchardRpcCall.batchDrawSupportAgri(drawActivityId, drawScene, times));
+                if (bJo != null && MessageUtil.checkSuccess(TAG, bJo)) {
+                    JSONArray list = bJo.optJSONArray("drawResultList");
+                    for (int k = 0; list != null && k < list.length(); k++) {
+                        JSONObject item = list.optJSONObject(k);
+                        JSONObject pv = item != null ? item.optJSONObject("prizeVO") : null;
+                        if (pv == null) {
+                            continue;
+                        }
+                        String pName = pv.optString("prizeName", pv.optString("prizePopDesc", ""));
+                        String pId = pv.optString("prizeId", "").toLowerCase(Locale.ROOT);
+                        long cnt = 0;
+                        try {
+                            cnt = Long.parseLong(pv.optString("decideAwardCount", "0").trim());
+                        } catch (Throwable ignored) {
+                        }
+                        // 直接肥料按克累计（名称含肥或标识为肥料且非券类）；券与购买权益只计数不写克数
+                        boolean isManure = !pName.contains("券") && !pName.contains("折")
+                                && (pName.contains("肥") || pId.contains("feiliao") || pId.contains("manure"));
+                        if (isManure && cnt > 0) {
+                            totalManure += cnt;
+                        } else {
+                            otherPrizeCount++;
+                        }
+                    }
+                    JSONObject asset = bJo.optJSONObject("drawAsset");
+                    if (asset != null && asset.optInt("blance", -1) >= 0) {
+                        remain = asset.optInt("blance", remain - times);
+                    } else {
+                        remain = Math.max(0, remain - times);
+                    }
+                    failStreak = 0;
+                } else {
+                    failStreak++;
+                    if (failStreak >= 2) {
+                        Log.i(TAG, "助农刮刮卡连续批次未成功，提前结束本轮剩余刮卡");
+                        break;
+                    }
+                    TimeUtil.sleep(2000);
+                    continue;
+                }
+                TimeUtil.sleep(900);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            JSONObject endDetail = querySupportAgriDetail(periodId);
+            if (endDetail != null && endDetail.optJSONObject("personal") != null) {
+                remain = Math.max(0, endDetail.optJSONObject("personal").optInt("availableDrawTimes", remain));
+            }
+            int used = Math.max(0, startRemain - remain);
+            if (used > 0) {
+                StringBuilder sb = new StringBuilder("助农刮刮卡🎰刮开[" + used + "张]");
+                if (totalManure > 0) {
+                    sb.append("#获得[").append(totalManure).append("g肥料]");
+                }
+                if (otherPrizeCount > 0) {
+                    sb.append("#另得[卡券/权益*").append(otherPrizeCount).append("]");
+                }
+                if (remain > 0) {
+                    sb.append("#剩余待刮[").append(remain).append("张]");
+                }
+                Log.farm(sb.toString());
+            } else if (startRemain > 0) {
+                Log.farm("助农刮刮卡⚠️未完成刮奖[" + startRemain + "张本次未能刮出]");
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "handleSupportAgriScratch err:", t);
+        }
+    }
+
+    private JSONObject querySupportAgriDetail(String periodId) {
+        JSONObject jo = parseJsonQuiet(AntOrchardRpcCall.querySupportAgriActivity(periodId));
+        return jo != null && MessageUtil.checkSuccess(TAG, jo) ? jo : null;
+    }
+
+    private static JSONObject parseJsonQuiet(String s) {
+        try {
+            return s == null || s.trim().isEmpty() ? null : new JSONObject(s);
+        } catch (Throwable t) {
+            return null;
         }
     }
 
