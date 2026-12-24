@@ -327,7 +327,8 @@ public class AntDodo extends ModelTask {
                                         "dodo::" + sceneCode + "/" + taskType, verifyDone,
                                         () -> AntDodoRpcCall.finishTask(sceneCode, taskType))
                                 : GameTask.handleTargetUrlTask(
-                                        jumpUrl, "af-biodiversity", taskType, taskTitle, hint, verifyDone);
+                                        jumpUrl, "af-biodiversity", taskType, taskTitle, hint, verifyDone,
+                                        0, new GameTask.BlacklistTarget("AntDodoTaskList", taskTitle));
                         if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                             if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                                 receiveTaskAward(sceneCode, taskType, taskTitle);

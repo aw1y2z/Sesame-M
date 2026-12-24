@@ -2070,7 +2070,8 @@ public class AntFarm extends ModelTask {
             GameTask.GameReportOutcome gameOutcome = pureBrowse ? GameTask.GameReportOutcome.NOT_GAME
                     : GameTask.handleTargetUrlTask(targetUrl, "zhuangyuan",
                             gameKey, title, hint,
-                            () -> TaskAttemptPolicy.isDone(probeFarmStatus(bizKey)));
+                            () -> TaskAttemptPolicy.isDone(probeFarmStatus(bizKey)),
+                            0, new GameTask.BlacklistTarget("AntFarmDoFarmTaskList", title));
             if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                 isDoTask = gameOutcome == GameTask.GameReportOutcome.COMPLETED;
             } else if (!pureBrowse && ("Game".equals(task.optString("categorizationSecondLevel"))
@@ -3036,7 +3037,8 @@ public class AntFarm extends ModelTask {
                                             () -> AntFarmRpcCall.finishTask(taskType, sceneCode))
                                     : GameTask.handleTargetUrlTask(
                                             bizInfo.optString("targetUrl", ""), "zhuangyuan",
-                                            taskType + "#" + rightsTimes, label, verifyDone);
+                                            taskType + "#" + rightsTimes, label, verifyDone,
+                                            new GameTask.BlacklistTarget("AntFarmDrawMachineTaskList", title));
                             if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                                 if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                                     Log.farm("小鸡乐园✅[" + label + "]已上报");

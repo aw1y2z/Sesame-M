@@ -803,7 +803,8 @@ public final class AntForestGame {
                                             () -> AntForestRpcCall.finishTask(sceneCode, taskType))
                                     : GameTask.handleTargetUrlTask(
                                             bizInfo.optString("targetUrl", ""), "lianyun_senlin_leyuan",
-                                            taskType + "#" + rightsTimes, label, verifyDone);
+                                            taskType + "#" + rightsTimes, label, verifyDone,
+                                            new GameTask.BlacklistTarget("AntForestVitalityTaskList", title));
                             if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                                 if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                                     Log.forest("森林乐园✅[" + label + "]已上报");

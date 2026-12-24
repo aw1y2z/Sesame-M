@@ -118,9 +118,12 @@ public class ForestChouChouLe {
                         // 游戏类任务（如「【限时】玩游戏得2次机会」）：统一走游戏上报入口，
                         // 厂商动作码上报 + 游戏行为兜底，由入口做当日防重；已完成(FINISHED)时下方领奖分支照常处理
                         try {
-                            if ("TODO".equals(taskStatus)) {
+                            if ("TODO".equals(taskStatus) && !AntForestHuntTaskList.contains(taskType)) {
                                 String gameTarget = bizInfo.optString("targetUrl", "");
                                 String gameHint = taskName + " " + desc;
+                                io.github.aw1y2z.sesame.util.idMap.AntForestHuntTaskListMap.load();
+                                io.github.aw1y2z.sesame.util.idMap.AntForestHuntTaskListMap.add(taskType, taskName);
+                                io.github.aw1y2z.sesame.util.idMap.AntForestHuntTaskListMap.save();
                                 java.util.function.BooleanSupplier verifyDone =
                                         () -> TaskAttemptPolicy.isDone(
                                                 probeChouChouLeStatus(sceneCode, taskSceneCode, taskType));
@@ -131,7 +134,8 @@ public class ForestChouChouLe {
                                                 () -> AntForestRpcCall.finishTask(taskSceneCode, taskType))
                                         : GameTask.handleTargetUrlTask(
                                                 gameTarget, "lianyun_senlin_leyuan",
-                                                taskType + "#" + rightsTimes, gameHint, verifyDone);
+                                                taskType + "#" + rightsTimes, gameHint, verifyDone,
+                                                new GameTask.BlacklistTarget("AntForestHuntTaskList", taskType));
                                 if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                                     Log.forest("森林寻宝✅[" + taskName + "]已上报");
                                     doublecheck = true;
@@ -274,8 +278,8 @@ public class ForestChouChouLe {
                             continue;
                         }
 
-                        //黑名单任务跳过
-                        if (AntForestHuntTaskList.contains(taskName)) {
+                        //黑名单任务跳过（兼容按 taskType 记录的精确黑名单键，避免通用标题误伤同标题其它游戏）
+                        if (AntForestHuntTaskList.contains(taskName) || AntForestHuntTaskList.contains(taskType)) {
                             continue;
                         }
 

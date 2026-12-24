@@ -237,6 +237,10 @@ final class AntForestTask {
                                         if (!taskName.isEmpty()) {
                                             AntForestHuntTaskListMap.add(taskName, taskName);
                                         }
+                                        String huntTaskType = taskBaseInfo.optString("taskType", "");
+                                        if (!huntTaskType.isEmpty()) {
+                                            AntForestHuntTaskListMap.add(huntTaskType, taskName);
+                                        }
                                     }
                                 }
                             }

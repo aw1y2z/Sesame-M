@@ -757,7 +757,8 @@ public class AntStall extends ModelTask {
                             ? GameTask.finishDurationTaskFast("stall::" + taskType, verifyDone,
                                     () -> AntStallRpcCall.finishTask(taskType))
                             : GameTask.handleTargetUrlTask(
-                                    bizInfo.optString("targetUrl", ""), "AST", taskType, title, verifyDone);
+                                    bizInfo.optString("targetUrl", ""), "AST", taskType, title, verifyDone,
+                                    new GameTask.BlacklistTarget("AntStallTaskList", title));
             if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                 // 仅列表确认完成才交由调用方领奖并记完成日志；ATTEMPTED 不虚报完成
                 return gameOutcome == GameTask.GameReportOutcome.COMPLETED;

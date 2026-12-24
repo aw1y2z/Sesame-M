@@ -2856,13 +2856,14 @@ public class AntMember extends BaseAntMember {
                 && "shichang".equals(vo.optString("gameTaskType", ""));
     }
 
-    /** 芝麻粒里的任务/转化类游戏任务：走统一游戏上报，只当日防重，绝不因 push 被拒而永久拉黑。 */
+    /** 芝麻粒里的任务/转化类游戏任务：走统一游戏上报，只当日防重；仅服务端计数类推不动时交常规自动拉黑。 */
     private boolean reportSesameGameTask(String taskTitle, String taskTemplateId, String jumpUrl,
                                          JSONObject vo) {
         String hint = GameTask.buildTaskHint(taskTitle, vo);
         GameTask.GameReportOutcome outcome = GameTask.handleTargetUrlTask(
                 jumpUrl, "zmxyzmlrw", taskTemplateId, taskTitle, hint,
-                () -> probeSesameTaskDone(taskTemplateId));
+                () -> probeSesameTaskDone(taskTemplateId), 0,
+                new GameTask.BlacklistTarget("MemberCreditSesameTaskList", taskTitle));
         // 无论本次列表是否已确认完成，当日都不再对同一任务重复动作（避免每轮重刷）
         Status.flagToday("AntMember::sesame::" + taskTitle);
         return outcome == GameTask.GameReportOutcome.COMPLETED;

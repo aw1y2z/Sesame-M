@@ -7,6 +7,7 @@ import io.github.aw1y2z.sesame.util.GameEventReporter;
 import io.github.aw1y2z.sesame.util.GameVendorReporter;
 import io.github.aw1y2z.sesame.util.HanziToPinyin;
 import io.github.aw1y2z.sesame.util.Log;
+import io.github.aw1y2z.sesame.util.MessageUtil;
 import io.github.aw1y2z.sesame.util.Status;
 import io.github.aw1y2z.sesame.util.idMap.UserIdMap;
 
@@ -49,6 +50,22 @@ public final class GameTask {
                     "wdhysj_game_richang_every_1", "wdhysj_game_zhuxian_every_1"));
 
     private static final String TAG = "GameTask";
+    /** 已核实无客户端动作代报通道、由游戏服务端按真实游玩计数的游戏（招募/战斗/订单类） */
+    private static final java.util.Set<String> SERVER_COUNTED_APPS = java.util.Set.of(
+            "2021006156610062", "2021005155672857", "2021006190692125",
+            "2021004173661702", "2060170000401223");
+
+    /** 游戏任务自动拉黑目标：调用点须传本模块黑名单字段名与该列表实际匹配的任务键 */
+    public static final class BlacklistTarget {
+        public final String listField;
+        public final String blackKey;
+
+        public BlacklistTarget(String listField, String blackKey) {
+            this.listField = listField;
+            this.blackKey = blackKey;
+        }
+    }
+
     /** 预置映射资源路径（src/main/resources/game/ 打进 APK，Xposed 下模块 ClassLoader 可读） */
     private static final String RES_GAMES = "game/games.json";
     private static final String RES_GAME_IDS = "game/game_ids.json";
@@ -921,6 +938,23 @@ public final class GameTask {
                                                         String attemptKey, String title,
                                                         String taskHint, BooleanSupplier verify,
                                                         int taskRequire) {
+        return handleTargetUrlTask(targetUrl, defaultChannel, attemptKey, title, taskHint, verify,
+                taskRequire, null);
+    }
+
+    /** 无 taskHint/taskRequire 且带自动拉黑目标的简写形态 */
+    public static GameReportOutcome handleTargetUrlTask(String targetUrl, String defaultChannel,
+                                                        String attemptKey, String title,
+                                                        BooleanSupplier verify, BlacklistTarget blacklistTarget) {
+        return handleTargetUrlTask(targetUrl, defaultChannel, attemptKey, title, title, verify,
+                0, blacklistTarget);
+    }
+
+    /** blacklistTarget 非空时，服务端计数类游戏后台推不动且列表复核仍未完成，交该模块自动拉黑 */
+    public static GameReportOutcome handleTargetUrlTask(String targetUrl, String defaultChannel,
+                                                        String attemptKey, String title,
+                                                        String taskHint, BooleanSupplier verify,
+                                                        int taskRequire, BlacklistTarget blacklistTarget) {
         String appId = extractGameAppId(targetUrl);
         String cleanTitle = title == null ? "" : title.replaceFirst("^(【[^】]*】)+", "").trim();
         String hint = taskHint == null || taskHint.isEmpty() ? title : taskHint;
@@ -941,13 +975,46 @@ public final class GameTask {
             return GameReportOutcome.NOT_GAME;
         }
         String dayFlag = "GameHandle::" + (attemptKey == null || attemptKey.isEmpty() ? appId : attemptKey);
-        if (Boolean.TRUE.equals(Status.hasFlagToday(dayFlag))) {
-            return GameReportOutcome.ATTEMPTED;
-        }
+        boolean triedToday = Boolean.TRUE.equals(Status.hasFlagToday(dayFlag));
         String channel = defaultChannel == null ? "" : defaultChannel;
         java.util.regex.Matcher cm = URL_CHANNEL_PATTERN.matcher(targetUrl);
         if (cm.find() && !cm.group(1).isEmpty()) {
             channel = cm.group(1);
+        }
+        String chInfo = "";
+        java.util.regex.Matcher chm = URL_CHINFO_PATTERN.matcher(targetUrl);
+        if (chm.find()) {
+            chInfo = chm.group(1);
+        }
+        // 已核实服务端按真实游玩计数的游戏：跳过盲试登录与动作码矩阵，行为兜底每天一次，列表仍未完成即交自动拉黑
+        if (!browseOnly && SERVER_COUNTED_APPS.contains(appId) && !isDurationHint(title, hint)) {
+            boolean confirmed = false;
+            if (verify != null) {
+                try {
+                    if (!triedToday) {
+                        GameEventReporter.reportPlayBehavior(appId, channel, chInfo);
+                        Thread.sleep(3_000);
+                    }
+                    confirmed = Boolean.TRUE.equals(verify.getAsBoolean());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (Throwable ignored) {
+                }
+            } else if (!triedToday) {
+                GameEventReporter.reportPlayBehavior(appId, channel, chInfo);
+            }
+            Status.flagToday(dayFlag);
+            if (confirmed) {
+                Log.i("游戏任务📣游戏行为兜底后列表已确认完成[" + title + "]");
+                return GameReportOutcome.COMPLETED;
+            }
+            if (blacklistTarget != null && verify != null) {
+                MessageUtil.autoBlackListGameTask(blacklistTarget.listField, blacklistTarget.blackKey);
+            }
+            return GameReportOutcome.ATTEMPTED;
+        }
+        if (triedToday) {
+            return GameReportOutcome.ATTEMPTED;
         }
         if (!browseOnly) {
             String[] outerSpec = extractOuterTaskSpec(targetUrl, appId);
@@ -962,11 +1029,6 @@ public final class GameTask {
             }
         }
         // 厂商无动作接口或上报未推进时：走通用游戏行为上报兜底（场景标识用调用方传入的本家场景，非跳转渠道码）
-        String chInfo = "";
-        java.util.regex.Matcher chm = URL_CHINFO_PATTERN.matcher(targetUrl);
-        if (chm.find()) {
-            chInfo = chm.group(1);
-        }
         // 游戏中心 CPS 的 SCENE_ID 取启动 query.channel（即 channel 变量），CH_INFO/时长来源取 chInfo
         GameEventReporter.reportPlayBehavior(appId, channel, chInfo);
         if (verify != null) {
@@ -985,6 +1047,13 @@ public final class GameTask {
         // 每天最多试一轮：未确认也打当日标记防止后续轮次重复慢刷；跨天自动失效再试
         Status.flagToday(dayFlag);
         return GameReportOutcome.ATTEMPTED;
+    }
+
+    /** 仅识别明确的时长/浮球玩法文案，避免时长任务误入服务端计数分支 */
+    private static boolean isDurationHint(String title, String hint) {
+        String text = (title == null ? "" : title) + " " + (hint == null ? "" : hint);
+        return text.contains("COUNT_DOWN") || text.contains("isStrollTask") || text.contains("FLOATBALL")
+                || java.util.regex.Pattern.compile("玩\\s*\\d+\\s*秒").matcher(text).find();
     }
 
     /** outer_multi_type_task 链接 originalMap.taskId 格式为 <appId>__<动作码>__<目标次数>，给出精确动作与次数 */
@@ -1482,14 +1551,14 @@ public final class GameTask {
                     return derived;
                 }
             }
-            // 没有动作码就无法推导 gid，只能记为未识别（每天一条，避免刷屏）
+            // 厂商未识别且动作码推导登录未命中，记为未识别（每天一条，避免刷屏）
             String flag = "GameDiscover::" + appId;
             if (Boolean.TRUE.equals(Status.hasFlagToday(flag))) {
                 return null;
             }
             Status.flagToday(flag);
-            Log.record("游戏任务🔍未识别[" + (title == null ? appId : title) + "]#appId=" + appId
-                    + "#缺少动作码");
+            Log.record("游戏任务🔍未识别厂商[" + (title == null ? appId : title) + "]#appId=" + appId
+                    + (action == null || action.isEmpty() ? "#链接未带动作码" : "#动作码推导登录未命中:" + action));
             return null;
         } catch (Throwable t) {
             Log.err(TAG, "resolveOrDiscover err:", t);

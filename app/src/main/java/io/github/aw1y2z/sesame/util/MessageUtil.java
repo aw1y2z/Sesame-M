@@ -422,6 +422,35 @@ public class MessageUtil {
     }
 
     /**
+     * 无客户端代报通道、由游戏服务端按真实游玩计数的任务专用自动拉黑入口。
+     * <p>已由用户手动或预置加入黑名单的条目不接管为自动项，避免自动解禁动用户数据。
+     */
+    public static boolean autoBlackListGameTask(String listField, String blackKey) {
+        if (listField == null || listField.isEmpty() || blackKey == null || blackKey.isEmpty()) {
+            return false;
+        }
+        String[] target = autoBlackListTarget(listField);
+        if (target == null) {
+            Log.i(TAG, "自动拉黑列表未登记:" + listField);
+            return false;
+        }
+        try {
+            AutoBlackListMap.ensureLoaded();
+            String key = autoBlackKey(target[0], listField, blackKey);
+            SelectModelField field = findTaskListField(target[0], listField);
+            if (field != null && field.getValue() != null && field.getValue().contains(blackKey)
+                    && !AutoBlackListMap.getMap().containsKey(key)) {
+                return false;
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "autoBlackListGameTask err:", t);
+            return false;
+        }
+        MarkTaskBlackList(target[0], listField, target[1], blackKey);
+        return true;
+    }
+
+    /**
      * 各任务列表的白名单：键为 listTitle（字段名，与 {@link #BLACKLIST_LIST_TARGETS} 一致），
      * 值为不应被「自动拉黑」机制添加的任务标题集合。
      * <p>只用于拦截自动拉黑入口（{@link #MarkTaskBlackList}），<b>绝不删除用户手动加入黑名单的条目</b>。

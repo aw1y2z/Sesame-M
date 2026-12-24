@@ -330,7 +330,7 @@ public final class GoldenBeansTasks {
                         continue;
                     }
                     // 游戏类任务：上报后统一收尾刷新列表补领，不当轮直接丢弃已做成奖励
-                    GameTask.GameReportOutcome gameOutcome = gameTaskOutcome(task, taskName, entry);
+                    GameTask.GameReportOutcome gameOutcome = gameTaskOutcome(task, taskName, entry, blacklistKey);
                     if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                         deferredTaskIds.add(taskId);
                         if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
@@ -458,7 +458,7 @@ public final class GoldenBeansTasks {
      * 游戏类任务：走统一游戏上报入口（厂商协议动作码按标题配次数上报，未推进时再走游戏行为兜底）。
      */
     private GameTask.GameReportOutcome gameTaskOutcome(JSONObject task, String taskName,
-                                                      GoldenBeansEntry entry) {
+                                                      GoldenBeansEntry entry, String blacklistKey) {
         try {
             JSONObject display = task.optJSONObject("taskDisplayConfig");
             String targetUrl = display == null ? "" : display.optString("targetUrl", "");
@@ -467,7 +467,8 @@ public final class GoldenBeansTasks {
             return GameTask.handleTargetUrlTask(
                     targetUrl, "goldenbean", taskId, taskName, hint,
                     () -> TaskAttemptPolicy.isDone(probeGoldenBeansStatus(entry, taskId)),
-                    task.optInt("taskRequire", 0));
+                    task.optInt("taskRequire", 0),
+                    new GameTask.BlacklistTarget("GoldenBeansTaskList", blacklistKey));
         } catch (Throwable t) {
             Log.i("金豆[" + entry.alias + "]任务⚠️[" + taskName + "]游戏上报异常:" + t);
             return GameTask.GameReportOutcome.NOT_GAME;

@@ -337,7 +337,8 @@ public class AntOrchard extends ModelTask {
                                                 io.github.aw1y2z.sesame.util.idMap.UserIdMap.getCurrentUid()))
                                 : GameTask.handleTargetUrlTask(
                                         bizInfo.optString("targetUrl", ""), "nongchangleyuan",
-                                        taskType + "#" + rightsTimes, taskName, verifyDone);
+                                        taskType + "#" + rightsTimes, taskName, verifyDone,
+                                        new GameTask.BlacklistTarget("OrchardChouChouLeTaskList", taskName));
                         if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                             if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                                 Log.farm("农场抽抽乐✅[" + taskName + "]已上报");
@@ -579,7 +580,8 @@ public class AntOrchard extends ModelTask {
                                         () -> AntOrchardRpcCall.finishTaskantorchard(taskType, sceneCode))
                                 : GameTask.handleTargetUrlTask(
                                         bizInfo.optString("targetUrl", ""), "nongchangleyuan",
-                                        taskType + "#" + rightsTimes, label, verifyDone);
+                                        taskType + "#" + rightsTimes, label, verifyDone,
+                                        new GameTask.BlacklistTarget("AntOrchardTaskList", title));
                         if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                             if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                                 Log.farm("农场乐园✅[" + label + "]已上报");
@@ -1815,7 +1817,8 @@ public class AntOrchard extends ModelTask {
                         task.getJSONObject("taskDisplayConfig").optString("targetUrl", ""),
                         "nongchangleyuan", taskKey, title,
                         GameTask.buildTaskHint(title, task.getJSONObject("taskDisplayConfig")),
-                        () -> TaskAttemptPolicy.isDone(probeOrchardTaskAwardStatus(taskKey)));
+                        () -> TaskAttemptPolicy.isDone(probeOrchardTaskAwardStatus(taskKey)),
+                        0, new GameTask.BlacklistTarget("AntOrchardTaskList", title));
                 if (gameOutcome != GameTask.GameReportOutcome.NOT_GAME) {
                     if (gameOutcome == GameTask.GameReportOutcome.COMPLETED) {
                         Log.farm("肥料任务🧾️完成[" + title + "]");
