@@ -3273,7 +3273,7 @@ public class AntFarm extends ModelTask {
             if (!MessageUtil.checkSuccess(TAG, jo)) {
                 return;
             }
-            if (!jo.has("spuItemInfoVo")) {
+            if (!jo.has("spuItemInfoVO")) {
                 return;
             }
             JSONObject spuItemInfoVo = jo.optJSONObject("spuItemInfoVO");
