@@ -16,15 +16,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FlipToBack
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
@@ -39,6 +44,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,6 +74,7 @@ import io.github.aw1y2z.sesame.util.ToastUtil
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
 import top.yukonga.miuix.kmp.preference.RadioButtonPreference
 import top.yukonga.miuix.kmp.basic.Text
@@ -243,7 +259,9 @@ fun SelectionEditContent(
             "SELECT_AND_COUNT" -> {
                 val csmf = configField as? SelectAndCountModelField
                 csmf?.clear()
-                sel.forEach { id -> csmf?.add(id, counts[id] ?: 1) }
+                val minCount = (csmf?.valueRangeMin ?: 0f).toInt()
+                val maxCount = (csmf?.valueRangeMax ?: 100f).toInt()
+                sel.forEach { id -> csmf?.add(id, (counts[id] ?: 1).coerceIn(minCount, maxCount)) }
             }
             "SELECT_AND_COUNT_ONE" -> {
                 val csmf = configField as? SelectAndCountOneModelField
@@ -449,16 +467,122 @@ fun SelectionEditContent(
                                         )
                                     }
                                 } else {
+                                    // 滑块数值支持点击后原地输入精确值：范围仍按字段的 valueRangeMin/Max
+                                    val range = run {
+                                        val f = liveField as? SelectAndCountModelField
+                                        (f?.valueRangeMin ?: 0f)..(f?.valueRangeMax ?: 100f)
+                                    }
+                                    val minCount = range.start.roundToInt()
+                                    val maxCount = range.endInclusive.roundToInt()
                                     var sliderValue by remember(opt.id) { mutableFloatStateOf((counts[opt.id] ?: defaultCount).toFloat()) }
+                                    var editing by remember(opt.id) { mutableStateOf(false) }
+                                    // onFocusChanged 首次会回调 isFocused=false，只有真正获得过焦点后的失焦才提交
+                                    var hadFocus by remember(opt.id) { mutableStateOf(false) }
+                                    var inputValue by remember(opt.id) { mutableStateOf(TextFieldValue("")) }
+                                    val focusRequester = remember(opt.id) { FocusRequester() }
+                                    val focusManager = LocalFocusManager.current
+
+                                    fun commitInput() {
+                                        if (!editing) return
+                                        val parsed = inputValue.text.toIntOrNull()
+                                        val next = (parsed ?: sliderValue.roundToInt()).coerceIn(minCount, maxCount)
+                                        if (next != sliderValue.roundToInt()) {
+                                            sliderValue = next.toFloat()
+                                            counts = counts + (opt.id to next)
+                                            dirty = true
+                                        }
+                                        hadFocus = false
+                                        editing = false
+                                    }
+
+                                    LaunchedEffect(editing) {
+                                        if (editing) focusRequester.requestFocus()
+                                    }
+
                                     SliderPreference(
                                         title = "数量",
                                         value = sliderValue,
-                                        valueRange = run {
-                                            val f = liveField as? SelectAndCountModelField
-                                            (f?.valueRangeMin ?: 0f)..(f?.valueRangeMax ?: 100f)
+                                        valueRange = range,
+                                        valueText = null,
+                                        endActions = {
+                                            if (editing) {
+                                                BasicTextField(
+                                                    value = inputValue,
+                                                    onValueChange = { tv ->
+                                                        val filtered = tv.text.filter { it.isDigit() }
+                                                        inputValue = TextFieldValue(
+                                                            filtered,
+                                                            TextRange(
+                                                                tv.selection.start.coerceIn(0, filtered.length),
+                                                                tv.selection.end.coerceIn(0, filtered.length)
+                                                            )
+                                                        )
+                                                    },
+                                                    modifier = Modifier
+                                                        .width(64.dp)
+                                                        .background(MiuixTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(8.dp))
+                                                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                                                        .focusRequester(focusRequester)
+                                                        .onFocusChanged { state ->
+                                                            if (state.isFocused) {
+                                                                hadFocus = true
+                                                            } else if (hadFocus) {
+                                                                commitInput()
+                                                            }
+                                                        },
+                                                    singleLine = true,
+                                                    textStyle = MiuixTheme.textStyles.body2.copy(
+                                                        color = MiuixTheme.colorScheme.onBackground,
+                                                        textAlign = TextAlign.End
+                                                    ),
+                                                    keyboardOptions = KeyboardOptions(
+                                                        keyboardType = KeyboardType.Number,
+                                                        imeAction = ImeAction.Done
+                                                    ),
+                                                    keyboardActions = KeyboardActions(onDone = {
+                                                        commitInput()
+                                                        focusManager.clearFocus()
+                                                    }),
+                                                    cursorBrush = SolidColor(MiuixTheme.colorScheme.primary)
+                                                )
+                                            } else {
+                                                // 小胶囊 + 铅笔图标，提示数字可点击输入
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                                                        .clickable {
+                                                            val current = sliderValue.roundToInt().toString()
+                                                            inputValue = TextFieldValue(current, TextRange(0, current.length))
+                                                            hadFocus = false
+                                                            editing = true
+                                                        }
+                                                        .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = sliderValue.roundToInt().toString(),
+                                                        style = MiuixTheme.textStyles.body2,
+                                                        color = MiuixTheme.colorScheme.onSurfaceVariantActions
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Edit,
+                                                        contentDescription = "输入数量",
+                                                        tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            }
                                         },
-                                        valueText = sliderValue.roundToInt().toString(),
-                                        onValueChange = { sliderValue = it },
+                                        onValueChange = {
+                                            // 拖动滑块时放弃未提交文本，以滑块为准
+                                            if (editing) {
+                                                hadFocus = false
+                                                editing = false
+                                            }
+                                            sliderValue = it
+                                        },
                                         onValueChangeFinished = {
                                             counts = counts + (opt.id to sliderValue.roundToInt())
                                             dirty = true
