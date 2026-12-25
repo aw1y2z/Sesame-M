@@ -125,6 +125,7 @@ public final class GameVendorReporter {
                 case "lumosfun": success = reportLumosfun(meta, appId, action, authCode, headers); break;
                 case "tanwan": success = reportTanwan(meta, appId, action, authCode, headers); break;
                 case "lieyou": success = reportLieyou(meta, appId, action, authCode, headers); break;
+                case "askb48": success = reportAskb48(meta, appId, action, authCode); break;
                 case "awsdk": success = reportAwSdk(meta, appId, action, authCode, headers); break;
                 case "huanyou7": success = reportHuanyou7(meta, appId, action, authCode, headers); break;
                 default:
@@ -446,6 +447,46 @@ public final class GameVendorReporter {
             reqHeaders.put("Authorization", "Bearer " + token);
         }
         return post(url + "?nonce=" + nonce + "&timestamp=" + timestamp, bodyStr, reqHeaders);
+    }
+
+    /** askb48（遮天）：get_ali_openid_1.php 换 open_id → ali_submit_1.php 上报动作码。 */
+    private static boolean reportAskb48(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String gameId = paramOr(appId, "gameId", "");
+        if (gameId.isEmpty()) {
+            return false;
+        }
+        String api = paramOr(appId, "api", "https://sdk.askb48.com/game/");
+        if (!api.endsWith("/")) {
+            api = api + "/";
+        }
+        String appIdNum = paramOr(appId, "appId", appId);
+        Map<String, String> empty = new LinkedHashMap<>();
+        String openResp = request("GET", api + "pc/get_ali_openid_1.php?code="
+                + URLEncoder.encode(authCode, "UTF-8") + "&pf=zfb&gameid="
+                + URLEncoder.encode(gameId, "UTF-8"), "", empty);
+        String openId = findString(openResp, "open_id");
+        if (openId.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#askb48 未取到 open_id，响应=" + shorten(openResp));
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = request("GET", api + "pc/ali_submit_1.php?app_id="
+                + URLEncoder.encode(appIdNum, "UTF-8") + "&open_id="
+                + URLEncoder.encode(openId, "UTF-8") + "&action_code="
+                + URLEncoder.encode(action, "UTF-8") + "&action_finish_date="
+                + System.currentTimeMillis() + "&action_finish_channel="
+                + URLEncoder.encode(channel, "UTF-8") + "&gameid="
+                + URLEncoder.encode(gameId, "UTF-8"), "", empty);
+        JSONObject json = new JSONObject(resp);
+        JSONObject result = json.optJSONObject("alipay_user_gamecenter_incrementgameaction_submit_response");
+        boolean ok = result != null && "10000".equals(result.optString("code"));
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
     }
 
     /** lieyou（乐游/igame58）：getOpenId?code= 换 openid → ali/action/submit 上报 behaviour。 */
