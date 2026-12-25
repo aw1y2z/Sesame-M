@@ -789,7 +789,7 @@ public final class GameVendorReporter {
         return ok;
     }
 
-    /** msqyj（美食奇遇记，d3games）：api/login 换 uid/openid/token → api/ali/incrementgameaction/submit。 */
+    /** d3games 家族（msqyj/农场泡泡龙）：login 换 uid/openid/token → 动作提交；域名与接口由表 param 指定。 */
     private static boolean reportMsqyj(Meta meta, String appId, String action, String authCode) throws Exception {
         if (authCode == null || authCode.isEmpty()) {
             return false;
@@ -797,6 +797,9 @@ public final class GameVendorReporter {
         String appKey = paramOr(appId, "appkey", "192398bf853974a546a8e6c522d04b8a");
         String ver = paramOr(appId, "ver", "3.53.0");
         String gameId = paramOr(appId, "gameid", "10161");
+        String base = paramOr(appId, "base", "https://msqyj.d3games.com");
+        String loginPath = paramOr(appId, "loginPath", "/api/login");
+        String submitPath = paramOr(appId, "submitPath", "/api/ali/incrementgameaction/submit");
         String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
         long now = System.currentTimeMillis() / 1000L;
         JSONObject login = new JSONObject();
@@ -814,6 +817,7 @@ public final class GameVendorReporter {
         putLoginProp(login, props, "creative_id", "");
         putLoginProp(login, props, "advertister_id", "");
         putLoginProp(login, props, "request_id", "");
+        putLoginProp(login, props, "ip", "");
         putLoginProp(login, props, "code", authCode);
         putLoginProp(login, props, "ver", ver);
         putLoginProp(login, props, "gameid", gameId);
@@ -823,7 +827,7 @@ public final class GameVendorReporter {
         login.put("sign", md5(d3Query(props) + appKey));
         Map<String, String> jsonHeaders = new LinkedHashMap<>();
         jsonHeaders.put("Content-Type", "application/json; charset=utf-8");
-        String loginResp = post("https://msqyj.d3games.com/api/login", login.toString(), jsonHeaders);
+        String loginResp = post(base + loginPath, login.toString(), jsonHeaders);
         JSONObject lj = new JSONObject(loginResp);
         JSONObject ldata = lj.optJSONObject("data");
         if (!"0".equals(lj.optString("code")) || ldata == null) {
@@ -861,8 +865,7 @@ public final class GameVendorReporter {
         rp.put("time_stamp", String.valueOf(ts));
         report.put("sign", md5(d3Query(rp) + appKey));
         Objects.requireNonNull(REQUEST.get()).reporting = true;
-        String resp = post("https://msqyj.d3games.com/api/ali/incrementgameaction/submit",
-                report.toString(), jsonHeaders);
+        String resp = post(base + submitPath, report.toString(), jsonHeaders);
         JSONObject rj = new JSONObject(resp);
         boolean ok = "0".equals(rj.optString("code"));
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
