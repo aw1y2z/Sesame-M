@@ -117,6 +117,7 @@ public final class GameVendorReporter {
                 case "moxigame": success = reportMoxigame(meta, appId, action, authCode); break;
                 case "ewan": success = reportEwan(meta, appId, action, authCode); break;
                 case "ckppx": success = reportCkppx(meta, action, authCode); break;
+                case "msqyj": success = reportMsqyj(meta, appId, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
                 case "dianli100": success = reportDianli100(meta, appId, action, authCode, headers); break;
@@ -776,6 +777,105 @@ public final class GameVendorReporter {
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
+    }
+
+    /** msqyj（美食奇遇记，d3games）：api/login 换 uid/openid/token → api/ali/incrementgameaction/submit。 */
+    private static boolean reportMsqyj(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String appKey = paramOr(appId, "appkey", "192398bf853974a546a8e6c522d04b8a");
+        String ver = paramOr(appId, "ver", "3.53.0");
+        String gameId = paramOr(appId, "gameid", "10161");
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        long now = System.currentTimeMillis() / 1000L;
+        JSONObject login = new JSONObject();
+        Map<String, String> props = new LinkedHashMap<>();
+        putLoginProp(login, props, "channel", channel);
+        putLoginProp(login, props, "model", Build.MODEL == null ? "" : Build.MODEL);
+        putLoginProp(login, props, "version", "12.12.66.8000");
+        putLoginProp(login, props, "system", Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE);
+        putLoginProp(login, props, "platform", "Android");
+        login.put("shareuid", 0);
+        putLoginProp(login, props, "scene", "0");
+        putLoginProp(login, props, "sharekey", "");
+        putLoginProp(login, props, "shareid", "0");
+        putLoginProp(login, props, "clue_token", "");
+        putLoginProp(login, props, "creative_id", "");
+        putLoginProp(login, props, "advertister_id", "");
+        putLoginProp(login, props, "request_id", "");
+        putLoginProp(login, props, "code", authCode);
+        putLoginProp(login, props, "ver", ver);
+        putLoginProp(login, props, "gameid", gameId);
+        putLoginProp(login, props, "appid", appId);
+        putLoginProp(login, props, "sign_type", "md5");
+        putLoginProp(login, props, "time_stamp", String.valueOf(now));
+        login.put("sign", md5(d3Query(props) + appKey));
+        Map<String, String> jsonHeaders = new LinkedHashMap<>();
+        jsonHeaders.put("Content-Type", "application/json; charset=utf-8");
+        String loginResp = post("https://msqyj.d3games.com/api/login", login.toString(), jsonHeaders);
+        JSONObject lj = new JSONObject(loginResp);
+        JSONObject ldata = lj.optJSONObject("data");
+        if (!"0".equals(lj.optString("code")) || ldata == null) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#msqyj 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+        long uid = ldata.optLong("uid", 0L);
+        String openId = ldata.optString("openid", "");
+        String token = ldata.optString("token", "");
+        if (uid <= 0L || openId.isEmpty() || token.isEmpty()) {
+            return false;
+        }
+        long ts = System.currentTimeMillis() / 1000L;
+        JSONObject report = new JSONObject();
+        Map<String, String> rp = new LinkedHashMap<>();
+        report.put("uid", uid);
+        rp.put("uid", String.valueOf(uid));
+        report.put("token", token);
+        rp.put("token", token);
+        report.put("openid", openId);
+        rp.put("openid", openId);
+        report.put("action_code", action);
+        rp.put("action_code", action);
+        report.put("action_finish_channel", channel);
+        rp.put("action_finish_channel", channel);
+        report.put("ver", ver);
+        rp.put("ver", ver);
+        report.put("gameid", gameId);
+        rp.put("gameid", gameId);
+        report.put("appid", appId);
+        rp.put("appid", appId);
+        report.put("sign_type", "md5");
+        rp.put("sign_type", "md5");
+        report.put("time_stamp", String.valueOf(ts));
+        rp.put("time_stamp", String.valueOf(ts));
+        report.put("sign", md5(d3Query(rp) + appKey));
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post("https://msqyj.d3games.com/api/ali/incrementgameaction/submit",
+                report.toString(), jsonHeaders);
+        JSONObject rj = new JSONObject(resp);
+        boolean ok = "0".equals(rj.optString("code"));
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    private static void putLoginProp(JSONObject body, Map<String, String> props, String k, String v)
+            throws Exception {
+        body.put(k, v);
+        props.put(k, v);
+    }
+
+    private static String d3Query(Map<String, String> params) {
+        StringBuilder sb = new StringBuilder();
+        for (String key : new java.util.TreeMap<>(params).keySet()) {
+            String val = params.get(key);
+            if (val == null || val.isEmpty() || "0".equals(val) || "ver".equals(key) || "pkv".equals(key)) {
+                continue;
+            }
+            sb.append(key).append('=').append(val);
+        }
+        return sb.toString();
     }
 
     /** ckppx（彩块砰砰消）：WebSocket 二进制帧（4字节大端 msgType + protobuf），1001 登录 → 30012 行为上报。 */
