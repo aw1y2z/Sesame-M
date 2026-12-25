@@ -2157,6 +2157,16 @@ public final class GameVendorReporter {
         event.put("launch_options", new JSONObject().put("channel", meta.channel));
         event.put("event", "alipay_game_action");
         event.put("action_code", action);
+        // 厂商转发到支付宝时会校验角色信息，缺 role_id 直接拒绝
+        event.put("role_id", userId);
+        event.put("role_name", "玩家" + userId.substring(Math.max(0, userId.length() - 4)));
+        event.put("role_level", 1);
+        event.put("server_id", "1");
+        event.put("server_name", "");
+        event.put("vip", 0);
+        event.put("level", 1);
+        event.put("power", 0);
+        event.put("combat_power", 0);
 
         Map<String, String> reportParams = new LinkedHashMap<>(loginParams);
         reportParams.remove("sign");
