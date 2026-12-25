@@ -3273,11 +3273,8 @@ public class AntFarm extends ModelTask {
             if (!MessageUtil.checkSuccess(TAG, jo)) {
                 return;
             }
-            if (!jo.has("spuItemInfoVo")) {
-                return;
-            }
-            JSONObject spuItemInfoVo = jo.optJSONObject("spuItemInfoVO");
-            getSkuInfoByItemInfoVO(spuItemInfoVo);
+            // getMallItemDetail 的真实响应顶层是 mallItemDetail（不是 spuItemInfoVO）
+            parseMallItemDetail(jo.optJSONObject("mallItemDetail"));
         } catch (Throwable th) {
             Log.err(TAG, "getSkuInfoBySpuId err:", th);
         }
@@ -3290,16 +3287,34 @@ public class AntFarm extends ModelTask {
             if (!MessageUtil.checkSuccess(TAG, jo)) {
                 return;
             }
-            JSONObject mallItemDetail = jo.optJSONObject("mallItemDetail");
-            if (!mallItemDetail.has("mallSubItemDetailList")) {
+            parseMallItemDetail(jo.optJSONObject("mallItemDetail"));
+        } catch (Throwable th) {
+            Log.err(TAG, "getSkuInfoByItemInfoVO err:", th);
+        }
+    }
+
+    /** 解析 getMallItemDetail 的 mallItemDetail，SKU 入库并保存映射。 */
+    private void parseMallItemDetail(JSONObject mallItemDetail) {
+        try {
+            if (mallItemDetail == null) {
                 return;
             }
-            JSONArray mallSubItemDetailList = mallItemDetail.getJSONArray("mallSubItemDetailList");
+            JSONArray mallSubItemDetailList = mallItemDetail.optJSONArray("mallSubItemDetailList");
+            if (mallSubItemDetailList == null) {
+                return;
+            }
+            String spuId = mallItemDetail.optString("spuId", "");
             for (int i = 0; i < mallSubItemDetailList.length(); i++) {
-                JSONObject skuModel = mallSubItemDetailList.getJSONObject(i);
-                String skuId = skuModel.getString("skuId");
-                String skuName = skuModel.getString("skuName");
-                if (!skuModel.has("spuId")) {
+                JSONObject skuModel = mallSubItemDetailList.optJSONObject(i);
+                if (skuModel == null) {
+                    continue;
+                }
+                String skuId = skuModel.optString("skuId", "");
+                String skuName = skuModel.optString("skuName", "");
+                if (skuId.isEmpty() || skuName.isEmpty()) {
+                    continue;
+                }
+                if (!skuModel.has("spuId") && !spuId.isEmpty()) {
                     skuModel.put("spuId", spuId);
                 }
                 skuInfo.put(skuId, skuModel);
@@ -3307,7 +3322,7 @@ public class AntFarm extends ModelTask {
             }
             GameCenterMallItemMap.save(UserIdMap.getCurrentUid());
         } catch (Throwable th) {
-            Log.err(TAG, "getSkuInfoByItemInfoVO err:", th);
+            Log.err(TAG, "parseMallItemDetail err:", th);
         }
     }
 
