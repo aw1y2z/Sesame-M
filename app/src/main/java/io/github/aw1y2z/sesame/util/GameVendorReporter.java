@@ -118,6 +118,7 @@ public final class GameVendorReporter {
                 case "ewan": success = reportEwan(meta, appId, action, authCode); break;
                 case "ckppx": success = reportCkppx(meta, action, authCode); break;
                 case "msqyj": success = reportMsqyj(meta, appId, action, authCode); break;
+                case "mg": success = reportMg(meta, appId, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
                 case "dianli100": success = reportDianli100(meta, appId, action, authCode, headers); break;
@@ -876,6 +877,121 @@ public final class GameVendorReporter {
             sb.append(key).append('=').append(val);
         }
         return sb.toString();
+    }
+
+    /** mg（我叫MT：崛起，masdk）：users/mgLogin/zfb 换 uid/token → miniGame/zfbGameAction。 */
+    private static boolean reportMg(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "lianyun_senlin_leyuan" : meta.channel;
+        String gameId = paramOr(appId, "gameid", "60");
+        String pkgId = paramOr(appId, "pkgid", "1600");
+        String pkgBnd = paramOr(appId, "pkgbnd", "com.wjmtjq.aliminigame");
+        String mgId = paramOr(appId, "mgid", "104");
+        String devId = paramOr(appId, "devid", "f75f436ce62577e5c44325c0a0d7f472");
+        String sdkHost = paramOr(appId, "host", "https://inland-sdk.lzgame.top");
+        String logHost = paramOr(appId, "logHost", "https://inland-log.lzgame.top");
+        String appVer = alipayVersion();
+        String model = Build.MODEL == null ? "" : Build.MODEL;
+        Map<String, String> formHeaders = new LinkedHashMap<>();
+        formHeaders.put("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
+        String launch = "{\"query\":{\"channel\":" + JSONObject.quote(channel) + "},\"referrerInfo\":{}}";
+        JSONObject sys = new JSONObject();
+        sys.put("screenWidth", 1080);
+        sys.put("screenHeight", 2400);
+        sys.put("windowWidth", 392);
+        sys.put("windowHeight", 872);
+        sys.put("pixelRatio", 2.75);
+        sys.put("model", model);
+        sys.put("system", Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE);
+        sys.put("platform", "Android");
+        sys.put("version", appVer);
+        sys.put("language", "zh-Hans");
+        sys.put("isIphoneXSeries", false);
+        sys.put("_os", 0);
+        sys.put("appName", "Alipay");
+        StringBuilder login = new StringBuilder();
+        mgAppend(login, "devid", "");
+        mgAppend(login, "gameid", gameId);
+        mgAppend(login, "pkgid", pkgId);
+        mgAppend(login, "pkgbnd", pkgBnd);
+        mgAppend(login, "adid", "");
+        mgAppend(login, "promotion_id", "");
+        mgAppend(login, "oaid", "");
+        mgAppend(login, "imei", "");
+        mgAppend(login, "androidid", "");
+        mgAppend(login, "osver", "17");
+        mgAppend(login, "exmodel", model);
+        mgAppend(login, "versioncode", "1");
+        mgAppend(login, "os", "0");
+        mgAppend(login, "lang", "zh");
+        mgAppend(login, "sdkver", "1.4.6");
+        mgAppend(login, "appver", appVer);
+        mgAppend(login, "apiver", "1");
+        mgAppend(login, "reqid", System.currentTimeMillis() + Long.toString(RANDOM.nextInt(0x100000), 36));
+        mgAppend(login, "mgquery[channel]", channel);
+        mgAppend(login, "channel", channel);
+        mgAppend(login, "mg_param[auth_code]", authCode);
+        mgAppend(login, "mg_param[isadu]", "0");
+        mgAppend(login, "type", "zfb");
+        mgAppend(login, "mgid", mgId);
+        mgAppend(login, "actived", "0");
+        mgAppend(login, "scene", "");
+        mgAppend(login, "launch_option", launch);
+        mgAppend(login, "system_info", sys.toString());
+        String loginResp = post(sdkHost + "/users/mgLogin/zfb", login.toString(), formHeaders);
+        JSONObject lj = new JSONObject(loginResp);
+        JSONObject ldata = lj.optJSONObject("result");
+        if (lj.optInt("code", -1) != 200 || ldata == null) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#mg 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+        String uid = ldata.optString("uid", "");
+        String token = ldata.optString("token", "");
+        if (uid.isEmpty() || token.isEmpty()) {
+            return false;
+        }
+        StringBuilder report = new StringBuilder();
+        mgAppend(report, "devid", devId);
+        mgAppend(report, "gameid", gameId);
+        mgAppend(report, "pkgid", pkgId);
+        mgAppend(report, "pkgbnd", pkgBnd);
+        mgAppend(report, "adid", "");
+        mgAppend(report, "promotion_id", "");
+        mgAppend(report, "oaid", "");
+        mgAppend(report, "imei", "");
+        mgAppend(report, "androidid", "");
+        mgAppend(report, "osver", "17");
+        mgAppend(report, "exmodel", model);
+        mgAppend(report, "versioncode", "1");
+        mgAppend(report, "os", "0");
+        mgAppend(report, "lang", "zh");
+        mgAppend(report, "sdkver", "1.4.6");
+        mgAppend(report, "appver", appVer);
+        mgAppend(report, "apiver", "1");
+        mgAppend(report, "reqid", System.currentTimeMillis() + Long.toString(RANDOM.nextInt(0x100000), 36));
+        mgAppend(report, "uid", uid);
+        mgAppend(report, "mgid", mgId);
+        mgAppend(report, "action_code", action);
+        mgAppend(report, "action_finish_channel", channel);
+        Map<String, String> reportHeaders = new LinkedHashMap<>(formHeaders);
+        reportHeaders.put("Token", token);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post(logHost + "/miniGame/zfbGameAction", report.toString(), reportHeaders);
+        JSONObject rj = new JSONObject(resp);
+        boolean ok = rj.optInt("code", -1) == 200;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    private static void mgAppend(StringBuilder sb, String key, String value) throws Exception {
+        if (sb.length() > 0) {
+            sb.append('&');
+        }
+        sb.append(URLEncoder.encode(key, "UTF-8")).append('=')
+                .append(URLEncoder.encode(value == null ? "" : value, "UTF-8"));
     }
 
     /** ckppx（彩块砰砰消）：WebSocket 二进制帧（4字节大端 msgType + protobuf），1001 登录 → 30012 行为上报。 */
