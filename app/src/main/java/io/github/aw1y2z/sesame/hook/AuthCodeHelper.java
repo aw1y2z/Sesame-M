@@ -25,6 +25,11 @@ public class AuthCodeHelper {
         classLoader = loader;
     }
     
+    /** 同一 appId 取码请求最小间隔：失败或缓存缺失时最多每分钟登记一次，避免高频取码又不长时间拖住其它游戏 */
+    private static final long REQUEST_COOLDOWN_MS = 60 * 1000L;
+    private static final java.util.Map<String, Long> LAST_REQUEST =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     /** 优先读容器进程已取结果，本进程能取则取并共享，取不到则登记请求（主进程无 ariver 环境直取为 null，返回 null 时待下轮命中） */
     public static String getAuthCode(String appId) {
         String cached = AuthCodeBridge.get(appId);
@@ -37,7 +42,12 @@ public class AuthCodeHelper {
             AuthCodeBridge.put(appId, direct);
             return direct;
         }
-        AuthCodeBridge.request(appId);
+        long now = System.currentTimeMillis();
+        Long last = LAST_REQUEST.get(appId);
+        if (last == null || now - last > REQUEST_COOLDOWN_MS) {
+            LAST_REQUEST.put(appId, now);
+            AuthCodeBridge.request(appId);
+        }
         return null;
     }
 

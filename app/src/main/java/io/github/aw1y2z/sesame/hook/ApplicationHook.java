@@ -340,10 +340,15 @@ public class ApplicationHook extends XposedModule {
                         try {
                             Thread.sleep(1_500);
                             for (String appId : AuthCodeBridge.pending()) {
-                                String code = AuthCodeHelper.fetchDirect(appId);
-                                if (code != null) {
-                                    AuthCodeBridge.put(appId, code);
-                                    Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
+                                try {
+                                    String code = AuthCodeHelper.fetchDirect(appId);
+                                    if (code != null) {
+                                        AuthCodeBridge.put(appId, code);
+                                        Log.record("授权码桥✅[" + lpparam.processName + "][" + appId + "]");
+                                    }
+                                } finally {
+                                    // 每个请求只取一次：无论成败都消费掉，避免失败或缓存过期后每 1.5 秒重复取授权码
+                                    AuthCodeBridge.consume(appId);
                                 }
                             }
                         } catch (InterruptedException e) {

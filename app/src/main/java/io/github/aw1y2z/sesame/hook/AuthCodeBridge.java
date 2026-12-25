@@ -8,9 +8,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 import io.github.aw1y2z.sesame.util.ClassUtil;
 import io.github.aw1y2z.sesame.util.Log;
@@ -114,7 +112,7 @@ public final class AuthCodeBridge {
         }
     }
 
-    /** 容器进程：取出待取码的 appId 列表 */
+    /** 容器进程：取出待取码的 appId 列表（只含尚未消费的请求） */
     public static List<String> pending() {
         List<String> list = new ArrayList<>();
         synchronized (LOCK) {
@@ -124,31 +122,37 @@ public final class AuthCodeBridge {
                     return list;
                 }
                 JSONObject obj = read(f);
-                Set<String> done = new HashSet<>();
-                File res = new File(dir(), RES);
-                if (res.exists()) {
-                    JSONObject r = read(res);
-                    java.util.Iterator<String> it = r.keys();
-                    while (it.hasNext()) {
-                        String key = it.next();
-                        JSONObject item = r.optJSONObject(key);
-                        if (item != null && System.currentTimeMillis() - item.optLong("ts", 0) < TTL_MS) {
-                            done.add(key);
-                        }
-                    }
-                }
                 java.util.Iterator<String> it = obj.keys();
                 while (it.hasNext()) {
-                    String appId = it.next();
-                    if (!done.contains(appId)) {
-                        list.add(appId);
-                    }
+                    list.add(it.next());
                 }
             } catch (Throwable t) {
                 Log.record("授权码桥⚠️读取待取列表失败:" + t);
             }
         }
         return list;
+    }
+
+    /** 容器进程：消费一条待取码请求，保证同一请求只取一次、失败不无限重试 */
+    public static void consume(String appId) {
+        if (appId == null || appId.isEmpty()) {
+            return;
+        }
+        synchronized (LOCK) {
+            try {
+                File f = new File(dir(), REQ);
+                if (!f.exists()) {
+                    return;
+                }
+                JSONObject obj = read(f);
+                if (!obj.has(appId)) {
+                    return;
+                }
+                obj.remove(appId);
+                write(f, obj);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private static JSONObject read(File f) throws Exception {

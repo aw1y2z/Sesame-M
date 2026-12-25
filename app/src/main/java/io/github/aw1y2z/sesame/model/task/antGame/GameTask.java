@@ -1679,13 +1679,14 @@ public final class GameTask {
      */
     private String login() {
         try {
-            String authCode = AuthCodeHelper.getAuthCode(appId);
             String mark = AlipayMiniMarkHelper.getAlipayMiniMark(appId, version);
+            // 授权码：有未过期缓存则复用，无缓存或过期时按需补取一次
+            String authCode = AuthCodeHelper.getAuthCode(appId);
             String reqId = System.currentTimeMillis() + "_" + new Random().nextInt(350) + 1;
 
             JSONObject bodyJson = new JSONObject();
             bodyJson.put("v", version);
-            // 游戏服不校验 body 内 code，登录凭据是下方 header 的 alipayMiniMark
+            // 登录凭据是下方 header 的 alipayMiniMark，游戏服不校验 body 内 code
             bodyJson.put("code", authCode);
             bodyJson.put("pf", "zfb");
             bodyJson.put("reqId", reqId);
