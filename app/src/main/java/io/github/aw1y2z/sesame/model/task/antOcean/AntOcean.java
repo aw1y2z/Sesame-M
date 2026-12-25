@@ -1033,7 +1033,7 @@ public class AntOcean extends ModelTask {
             String sceneCode = task.getString("sceneCode");
             String taskType = task.getString("taskType");
             // 答题任务走独立流程
-            if (taskTitle.equals("每日任务：答题学海洋知识")) {
+            if (isOceanAnswerTask(taskType, taskTitle, bizInfo.optString("taskJumpUrl", ""))) {
                 if (answerQuestion()) {
                     Log.other("海洋任务🧾完成[" + taskTitle + "]");
                     return true;
@@ -1160,6 +1160,10 @@ public class AntOcean extends ModelTask {
         String title = bizInfo.optString("taskTitle", "");
         String taskDesc = bizInfo.optString("taskDesc", bizInfo.optString("taskContent", ""));
         String taskJumpUrl = bizInfo.optString("taskJumpUrl", bizInfo.optString("targetUrl", ""));
+        // 答题任务走本家答题流程，不做游戏/时长分流（跳转链接是 render 页面，会被下面的网页会场分支拦掉）
+        if (isOceanAnswerTask(taskType, title, taskJumpUrl)) {
+            return new OceanGameStep(GameTask.GameReportOutcome.NOT_GAME, false, 0);
+        }
         String hint = GameTask.buildTaskHint(title, bizInfo);
 
         // 时长极速结项只认服务端明确的浮球/倒计时/逛玩标记，不能仅凭描述含「30s」字样（导流会场非浮球任务不支持结项）
@@ -1328,6 +1332,12 @@ public class AntOcean extends ModelTask {
     }
 
     // 海洋答题任务
+    private static boolean isOceanAnswerTask(String taskType, String taskTitle, String taskJumpUrl) {
+        return (taskType != null && taskType.contains("ANTOCEAN_DATI_PINTU"))
+                || (taskTitle != null && taskTitle.contains("答题学海洋"))
+                || (taskJumpUrl != null && taskJumpUrl.contains("ANTOCEAN_DATI_PINTU"));
+    }
+
     private static Boolean answerQuestion() {
         // 与海洋其它任务一致：当天成功过就不再重复请求（服务端的 answered 只作兜底）
         if (Status.hasFlagToday("Ocean::ANSWER_QUESTION")) {
