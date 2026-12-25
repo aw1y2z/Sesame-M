@@ -421,6 +421,7 @@ public final class GameTask {
                         return false;
                     }
                     if (game.executeSingleReport(game.getTitle(), 1, 1, ch, action, true)) {
+                        game.triggerAslkOnline();
                         return true;
                     }
                     // 仅鉴权失败时 executeSingleReport 会清空 token，非鉴权失败不重登
@@ -630,6 +631,9 @@ public final class GameTask {
             }
             if (done == 0) {
                 continue;
+            }
+            if (!finished) {
+                game.triggerAslkOnline();
             }
             if (!finished && verify != null) {
                 try {
@@ -1721,16 +1725,28 @@ public final class GameTask {
      * 第一步：登录获取 Token 并缓存
      */
     private String login() {
+        String authCode = AuthCodeHelper.getAuthCode(appId);
+        String token = postAslkLogin(authCode);
+        if (token != null && !token.isEmpty()) {
+            this.cachedToken = token;
+            this.cachedTokenAt = System.currentTimeMillis();
+            // 登录是过程信息（每个游戏各自登录一次），进运行日志，不占「其他记录」
+            Log.record("登录成功✅Token已获取[" + title + "]");
+            return token;
+        }
+        return null;
+    }
+
+    /** aslk2018 登录请求：除换 token 外，玩家上线也会让厂商把已记账动作回传支付宝 */
+    private String postAslkLogin(String authCode) {
         try {
             String mark = AlipayMiniMarkHelper.getAlipayMiniMark(appId, version);
-            // 授权码：有未过期缓存则复用，无缓存或过期时按需补取一次
-            String authCode = AuthCodeHelper.getAuthCode(appId);
             String reqId = System.currentTimeMillis() + "_" + new Random().nextInt(350) + 1;
 
             JSONObject bodyJson = new JSONObject();
             bodyJson.put("v", version);
             // 登录凭据是下方 header 的 alipayMiniMark，游戏服不校验 body 内 code
-            bodyJson.put("code", authCode);
+            bodyJson.put("code", authCode == null ? "" : authCode);
             bodyJson.put("pf", "zfb");
             bodyJson.put("reqId", reqId);
             bodyJson.put("gid", gid);
@@ -1778,11 +1794,7 @@ public final class GameTask {
             if (resJson.optInt("code") == 1) {
                 JSONObject data = resJson.optJSONObject("data");
                 if (data != null) {
-                    this.cachedToken = data.optString("token");
-                    this.cachedTokenAt = System.currentTimeMillis();
-                    // 登录是过程信息（每个游戏各自登录一次），进运行日志，不占「其他记录」
-                    Log.record("登录成功✅Token已获取[" + title + "]");
-                    return this.cachedToken;
+                    return data.optString("token");
                 }
             } else {
                 Log.error("登录接口⚠️报错(Code" + respCode + "):" + responseText);
@@ -1791,6 +1803,17 @@ public final class GameTask {
             Log.error("登录过程🚨抛出异常:" + e.getMessage());
         }
         return null;
+    }
+
+    /** 动作上报后补发一次上线请求，触发厂商同步已记账的动作进度到支付宝 */
+    private void triggerAslkOnline() {
+        try {
+            String token = postAslkLogin(AuthCodeHelper.getAuthCode(appId));
+            if (token != null && !token.isEmpty()) {
+                Log.i("游戏上线🔄[" + title + "]");
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 窗口内复用 Token，避免同一轮多次上报反复登录 */
@@ -1895,6 +1918,9 @@ public final class GameTask {
                     break;
                 }
             }
+        }
+        if (successfulReports > 0) {
+            triggerAslkOnline();
         }
         return successfulReports;
     }
