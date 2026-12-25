@@ -46,6 +46,13 @@ public class AntOcean extends ModelTask {
     private static final String TAG = AntOcean.class.getSimpleName();
 
     /**
+     * 海洋随机任务里可直接 finishTask 完成、再 receiveTaskAward 领奖的类型：
+     * 跳转虽是 render 网页会场，但服务端支持直接上报完成并转为 FINISHED（抓包验证）。
+     */
+    private static final Set<String> DIRECT_FINISH_TASK_TYPES =
+            new HashSet<>(Arrays.asList("ANTOCEAN_GONGYI", "DAOLIU_GUGONG", "DAOLIU_MEISHIHONGBAO"));
+
+    /**
      * 获取任务名称
      *
      * @return 海洋任务名称
@@ -1156,6 +1163,11 @@ public class AntOcean extends ModelTask {
         String sceneCode = taskBaseInfo.optString("sceneCode", "");
         if (sceneCode.isEmpty()) {
             sceneCode = defaultScene;
+        }
+        // 服务端标记 autoCompleteTask=true 的任务无需真实行为，finishTask 可直接完成、再由 receiveTaskAward 领奖
+        // （帮好友清理垃圾 autoCompleteTask=false 时 finishTask 必被拒，可互证）；跳转虽是 render 网页会场也不能拦
+        if (bizInfo.optBoolean("autoCompleteTask", false) || DIRECT_FINISH_TASK_TYPES.contains(taskType)) {
+            return new OceanGameStep(GameTask.GameReportOutcome.NOT_GAME, false, 0);
         }
         String title = bizInfo.optString("taskTitle", "");
         String taskDesc = bizInfo.optString("taskDesc", bizInfo.optString("taskContent", ""));
