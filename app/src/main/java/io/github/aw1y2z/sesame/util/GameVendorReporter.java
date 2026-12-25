@@ -116,6 +116,7 @@ public final class GameVendorReporter {
                 case "mihuangame": success = reportMihuangame(meta, appId, action, authCode); break;
                 case "moxigame": success = reportMoxigame(meta, appId, action, authCode); break;
                 case "ewan": success = reportEwan(meta, appId, action, authCode); break;
+                case "ckppx": success = reportCkppx(meta, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
                 case "dianli100": success = reportDianli100(meta, appId, action, authCode, headers); break;
@@ -775,6 +776,332 @@ public final class GameVendorReporter {
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
+    }
+
+    /** ckppx（彩块砰砰消）：WebSocket 二进制帧（4字节大端 msgType + protobuf），1001 登录 → 30012 行为上报。 */
+    private static boolean reportCkppx(Meta meta, String action, String authCode) {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        WsConn conn = null;
+        try {
+            conn = WsConn.connect("gz.alipaygames.com", 8090);
+            if (conn == null) {
+                return false;
+            }
+            ByteArrayOutputStream login = new ByteArrayOutputStream();
+            pbString(login, 3, authCode);
+            pbVarintField(login, 2, 3);
+            pbVarintField(login, 4, 1);
+            conn.send(ckppxMsg(1001, login.toByteArray()));
+            long deadline = System.currentTimeMillis() + 8000L;
+            byte[] ticket = null;
+            while (System.currentTimeMillis() < deadline) {
+                byte[] msg = conn.readMessage();
+                if (msg == null || msg.length < 4) {
+                    return false;
+                }
+                int type = ((msg[0] & 0xFF) << 24) | ((msg[1] & 0xFF) << 16)
+                        | ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
+                if (type == 1002) {
+                    Map<Integer, Object> fields = pbParse(msg, 4);
+                    Object code = fields.get(1);
+                    long codeVal = code instanceof Number ? ((Number) code).longValue() : -1;
+                    Object t = fields.get(4);
+                    ticket = t instanceof byte[] ? (byte[]) t : null;
+                    if (codeVal != 0 || ticket == null) {
+                        Log.debug("游戏任务⏭️[" + meta.name + "]#ckppx 登录失败 code=" + codeVal);
+                        return false;
+                    }
+                    break;
+                }
+            }
+            if (ticket == null) {
+                return false;
+            }
+            String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+            String date = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(new Date());
+            String outBizNo = "ckppx-" + System.currentTimeMillis() + "-" + randomHex(8);
+            ByteArrayOutputStream report = new ByteArrayOutputStream();
+            pbString(report, 1, action);
+            pbString(report, 2, channel);
+            pbString(report, 3, date);
+            pbString(report, 4, outBizNo);
+            Objects.requireNonNull(REQUEST.get()).reporting = true;
+            conn.send(ckppxMsg(30012, report.toByteArray()));
+            boolean ok = false;
+            deadline = System.currentTimeMillis() + 8000L;
+            while (System.currentTimeMillis() < deadline) {
+                byte[] msg = conn.readMessage();
+                if (msg == null || msg.length < 4) {
+                    break;
+                }
+                int type = ((msg[0] & 0xFF) << 24) | ((msg[1] & 0xFF) << 16)
+                        | ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
+                if (type == 30013) {
+                    Map<Integer, Object> fields = pbParse(msg, 4);
+                    Object status = fields.get(1);
+                    ok = status instanceof Number && ((Number) status).longValue() == 0L;
+                    break;
+                }
+            }
+            Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败"));
+            return ok;
+        } catch (Throwable t) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#ckppx 异常:" + t.getMessage());
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.close();
+            }
+        }
+    }
+
+    private static byte[] ckppxMsg(int type, byte[] pb) {
+        byte[] out = new byte[pb.length + 4];
+        out[0] = (byte) (type >>> 24);
+        out[1] = (byte) (type >>> 16);
+        out[2] = (byte) (type >>> 8);
+        out[3] = (byte) type;
+        System.arraycopy(pb, 0, out, 4, pb.length);
+        return out;
+    }
+
+    private static void pbVarint(ByteArrayOutputStream out, long v) {
+        while ((v & ~0x7FL) != 0) {
+            out.write((int) ((v & 0x7F) | 0x80));
+            v >>>= 7;
+        }
+        out.write((int) v);
+    }
+
+    private static void pbVarintField(ByteArrayOutputStream out, int field, long v) {
+        pbVarint(out, field << 3);
+        pbVarint(out, v);
+    }
+
+    private static void pbString(ByteArrayOutputStream out, int field, String s) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        pbVarint(out, (field << 3) | 2);
+        pbVarint(out, b.length);
+        out.write(b, 0, b.length);
+    }
+
+    private static Map<Integer, Object> pbParse(byte[] buf, int off) {
+        Map<Integer, Object> map = new HashMap<>();
+        int pos = off;
+        while (pos < buf.length) {
+            long tag = 0;
+            int shift = 0;
+            while (pos < buf.length) {
+                int b = buf[pos++] & 0xFF;
+                tag |= (long) (b & 0x7F) << shift;
+                if ((b & 0x80) == 0) {
+                    break;
+                }
+                shift += 7;
+            }
+            int field = (int) (tag >>> 3);
+            int wire = (int) (tag & 7);
+            if (wire == 0) {
+                long val = 0;
+                shift = 0;
+                while (pos < buf.length) {
+                    int b = buf[pos++] & 0xFF;
+                    val |= (long) (b & 0x7F) << shift;
+                    if ((b & 0x80) == 0) {
+                        break;
+                    }
+                    shift += 7;
+                }
+                map.put(field, val);
+            } else if (wire == 2) {
+                long len = 0;
+                shift = 0;
+                while (pos < buf.length) {
+                    int b = buf[pos++] & 0xFF;
+                    len |= (long) (b & 0x7F) << shift;
+                    if ((b & 0x80) == 0) {
+                        break;
+                    }
+                    shift += 7;
+                }
+                int l = (int) len;
+                if (l < 0 || pos + l > buf.length) {
+                    break;
+                }
+                byte[] data = new byte[l];
+                System.arraycopy(buf, pos, data, 0, l);
+                pos += l;
+                map.put(field, data);
+            } else if (wire == 1) {
+                pos += 8;
+            } else if (wire == 5) {
+                pos += 4;
+            } else {
+                break;
+            }
+        }
+        return map;
+    }
+
+    private static final class WsConn {
+        final javax.net.ssl.SSLSocket socket;
+        final InputStream in;
+        final OutputStream out;
+
+        WsConn(javax.net.ssl.SSLSocket socket) throws IOException {
+            this.socket = socket;
+            this.in = new BufferedInputStream(socket.getInputStream());
+            this.out = socket.getOutputStream();
+        }
+
+        static WsConn connect(String host, int port) throws Exception {
+            javax.net.ssl.SSLSocket sock = (javax.net.ssl.SSLSocket)
+                    javax.net.ssl.SSLSocketFactory.getDefault().createSocket(host, port);
+            sock.setSoTimeout(8000);
+            sock.startHandshake();
+            String key = Base64.encodeToString(randomHex(16).getBytes(StandardCharsets.UTF_8),
+                    Base64.NO_WRAP);
+            String req = "GET / HTTP/1.1\r\nHost: " + host + ":" + port
+                    + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key
+                    + "\r\nSec-WebSocket-Version: 13\r\n\r\n";
+            OutputStream os = sock.getOutputStream();
+            os.write(req.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            InputStream is = new BufferedInputStream(sock.getInputStream());
+            ByteArrayOutputStream head = new ByteArrayOutputStream();
+            int b;
+            while ((b = is.read()) >= 0) {
+                head.write(b);
+                byte[] arr = head.toByteArray();
+                if (arr.length >= 4 && arr[arr.length - 4] == '\r' && arr[arr.length - 3] == '\n'
+                        && arr[arr.length - 2] == '\r' && arr[arr.length - 1] == '\n') {
+                    break;
+                }
+                if (arr.length > 4096) {
+                    break;
+                }
+            }
+            String resp = new String(head.toByteArray(), StandardCharsets.UTF_8);
+            if (!resp.contains(" 101")) {
+                sock.close();
+                return null;
+            }
+            return new WsConn(sock);
+        }
+
+        void send(byte[] payload) throws IOException {
+            out.write(0x82);
+            int len = payload.length;
+            if (len < 126) {
+                out.write(0x80 | len);
+            } else if (len < 65536) {
+                out.write(0x80 | 126);
+                out.write((len >>> 8) & 0xFF);
+                out.write(len & 0xFF);
+            } else {
+                out.write(0x80 | 127);
+                for (int i = 7; i >= 0; i--) {
+                    out.write((int) ((long) len >>> (8 * i)) & 0xFF);
+                }
+            }
+            byte[] mask = new byte[4];
+            RANDOM.nextBytes(mask);
+            out.write(mask);
+            byte[] masked = new byte[len];
+            for (int i = 0; i < len; i++) {
+                masked[i] = (byte) (payload[i] ^ mask[i & 3]);
+            }
+            out.write(masked);
+            out.flush();
+        }
+
+        private void readFully(byte[] buf) throws IOException {
+            int off = 0;
+            while (off < buf.length) {
+                int n = in.read(buf, off, buf.length - off);
+                if (n < 0) {
+                    throw new IOException("ws closed");
+                }
+                off += n;
+            }
+        }
+
+        byte[] readMessage() throws IOException {
+            ByteArrayOutputStream full = null;
+            while (true) {
+                int b0 = in.read();
+                if (b0 < 0) {
+                    return null;
+                }
+                int b1 = in.read();
+                if (b1 < 0) {
+                    return null;
+                }
+                boolean fin = (b0 & 0x80) != 0;
+                int op = b0 & 0x0F;
+                long len = b1 & 0x7F;
+                if (len == 126) {
+                    int hi = in.read() & 0xFF;
+                    int lo = in.read() & 0xFF;
+                    len = (hi << 8) | lo;
+                } else if (len == 127) {
+                    len = 0;
+                    for (int i = 0; i < 8; i++) {
+                        len = (len << 8) | (in.read() & 0xFF);
+                    }
+                }
+                byte[] mask = null;
+                if ((b1 & 0x80) != 0) {
+                    mask = new byte[4];
+                    readFully(mask);
+                }
+                byte[] data = new byte[(int) len];
+                readFully(data);
+                if (mask != null) {
+                    for (int i = 0; i < data.length; i++) {
+                        data[i] ^= mask[i & 3];
+                    }
+                }
+                if (op == 0x9) {
+                    sendControl(0x8A, data);
+                    continue;
+                }
+                if (op == 0x8) {
+                    return null;
+                }
+                if (op == 0xA) {
+                    continue;
+                }
+                if (full == null) {
+                    full = new ByteArrayOutputStream();
+                }
+                full.write(data);
+                if (fin) {
+                    return full.toByteArray();
+                }
+            }
+        }
+
+        private void sendControl(int firstByte, byte[] payload) throws IOException {
+            out.write(firstByte);
+            out.write(0x80 | payload.length);
+            byte[] mask = new byte[4];
+            RANDOM.nextBytes(mask);
+            out.write(mask);
+            for (int i = 0; i < payload.length; i++) {
+                out.write(payload[i] ^ mask[i & 3]);
+            }
+            out.flush();
+        }
+
+        void close() {
+            try {
+                socket.close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     /** ewan（疯狂水世界）：协议 300003 登录换 mopenid → 300026 动作上报，body 为 base64(URL编码 JSON)。 */

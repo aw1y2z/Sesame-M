@@ -127,6 +127,7 @@
     {"title":"下方了","appId":"2021006193673147","action":"xfl_game_pass_every_1","channel":"zhuangyuan","version":"1.0.0","sdk":"nebulamy","params":{"nebulaAppId":"30562","channelId":"3056220","companyId":"69","nbAppKey":"2c9618cb446d270177cf67bdbf10cd17","passportCode":"alipayminigame","paymentCode":"alipayminigame"},"actions":["xfl_game_pass_every_1"]},
     {"title":"赵云与阿斗","appId":"2021006159622573","action":"zyyad_game_duiju_every_1","channel":"xlyy_WJCNJT","version":"1.0.0","sdk":"mihuangame","params":{"channelAppId":"1229"},"actions":["zyyad_game_duiju_every_1"]},
     {"title":"会员小庭院","appId":"2021004143669557","action":"iaphyxty_game_hecheng_every_10","channel":"xlyy_WJCNJT","version":"1.0.0","sdk":"moxigame","actions":["iaphyxty_game_hecheng_every_10","iaphyxty_game_dingdan_every_5"]},
-    {"title":"疯狂水世界","appId":"2021006129632086","action":"fkssj_game_tanxian_every_1","channel":"nongchangleyuan","version":"1.0.0","sdk":"ewan","params":{"appid":"26028759","aid":"14021588","packetid":"70000410","cid":"1711","gameversion":"1.0.0"},"actions":["fkssj_game_tanxian_every_1","fkssj_game_dingdan_every_1"]}
+    {"title":"疯狂水世界","appId":"2021006129632086","action":"fkssj_game_tanxian_every_1","channel":"nongchangleyuan","version":"1.0.0","sdk":"ewan","params":{"appid":"26028759","aid":"14021588","packetid":"70000410","cid":"1711","gameversion":"1.0.0"},"actions":["fkssj_game_tanxian_every_1","fkssj_game_dingdan_every_1"]},
+    {"title":"彩块砰砰消","appId":"2021006171615475","action":"ckppx_game_pass_every_1","channel":"nongchangleyuan","version":"1.0.0","sdk":"ckppx","actions":["ckppx_game_pass_every_1","ckppx_game_daily_every_1","ckppx_game_task_every_1"]}
   ]
 }
