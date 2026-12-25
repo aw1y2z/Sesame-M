@@ -112,6 +112,8 @@ public final class GameVendorReporter {
                 case "dianwanshidai": success = reportDianwanshidai(meta, appId, action, authCode, headers); break;
                 case "yyxxgame": success = reportYyxx(meta, appId, action, headers); break;
                 case "nebula737": success = reportNebula(meta, action, authCode, headers); break;
+                case "nebulamy": success = reportNebulaMy(meta, appId, action, authCode); break;
+                case "mihuangame": success = reportMihuangame(meta, appId, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
                 case "dianli100": success = reportDianli100(meta, appId, action, authCode, headers); break;
@@ -691,6 +693,200 @@ public final class GameVendorReporter {
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败"));
         return ok;
     }
+
+    /** mihuangame（赵云与阿斗）：sys/user/login 换 authentication → sys/alipay/submit。 */
+    private static boolean reportMihuangame(Meta meta, String appId, String action,
+                                            String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String channelAppId = paramOr(appId, "channelAppId", "1229");
+        Map<String, String> jsonHeaders = new LinkedHashMap<>();
+        jsonHeaders.put("Content-Type", "application/json");
+        JSONObject login = new JSONObject();
+        try {
+            login.put("channelAppId", Integer.parseInt(channelAppId));
+        } catch (Throwable ignored) {
+            login.put("channelAppId", channelAppId);
+        }
+        login.put("code", authCode);
+        String loginResp = post("https://api01.mihuangame.com/api/v2/sys/user/login",
+                login.toString(), jsonHeaders);
+        JSONObject lr = new JSONObject(loginResp);
+        JSONObject ldata = lr.optJSONObject("data");
+        String token = ldata == null ? "" : ldata.optString("authentication", "");
+        if (lr.optInt("code", -1) != 0 || token.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#mihuangame 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        JSONObject report = new JSONObject();
+        report.put("action_code", action);
+        report.put("action_finish_date", System.currentTimeMillis());
+        report.put("action_finish_channel", channel);
+        Map<String, String> reportHeaders = new LinkedHashMap<>();
+        reportHeaders.put("Content-Type", "application/json");
+        reportHeaders.put("authentication", token);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post("https://api01.mihuangame.com/api/v2/sys/alipay/submit",
+                report.toString(), reportHeaders);
+        JSONObject rr = new JSONObject(resp);
+        boolean ok = !rr.has("code") || rr.optInt("code", 0) == 0;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    /** nebulamy（下方了等新版星云 SDK）：/account/user/detail 换 open_id → behavior/report。 */
+    private static boolean reportNebulaMy(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty() || meta.appKey.isEmpty() || meta.nebulaAppId.isEmpty()) {
+            return false;
+        }
+        String passport = paramOr(appId, "passportCode", "alipayminigame");
+        String payment = paramOr(appId, "paymentCode", "alipayminigame");
+        String sdkVer = paramOr(appId, "sdkVersion", "3.4.55");
+        String deviceId;
+        synchronized (GameVendorReporter.class) {
+            if (NEBULA_DEVICE_ID == null || NEBULA_DEVICE_ID.isEmpty()) {
+                NEBULA_DEVICE_ID = randomHex(32);
+            }
+            deviceId = NEBULA_DEVICE_ID;
+        }
+        long ts = System.currentTimeMillis() / 1000L;
+        Map<String, Object> scope = new LinkedHashMap<>();
+        scope.put("company_id", meta.companyId);
+        scope.put("app_id", meta.nebulaAppId);
+        scope.put("channel_id", parseNebulaChannelId(meta.channelId));
+        scope.put("union_id", "");
+        scope.put("open_id", "");
+        scope.put("device_id", deviceId);
+        scope.put("startup_id", deviceId);
+        scope.put("payment_code", payment);
+        scope.put("passport_code", passport);
+        scope.put("os", 1);
+        scope.put("network_mode", 1);
+        scope.put("device_type", Build.MODEL == null ? "" : Build.MODEL);
+        scope.put("os_version", Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE);
+        scope.put("sdk_version", sdkVer);
+        scope.put("timestamp", ts);
+        scope.put("is_debug", 0);
+
+        Map<String, Object> loginArgs = new LinkedHashMap<>(scope);
+        loginArgs.put("game_version", meta.version == null || meta.version.isEmpty() ? "1.0.0" : meta.version);
+        loginArgs.put("user_id", "0");
+        loginArgs.put("code", authCode);
+        loginArgs.put("passport_code", passport);
+        JSONObject loginBody = nebulaMySign(loginArgs, meta.appKey);
+        Map<String, String> jsonHeaders = new LinkedHashMap<>();
+        jsonHeaders.put("content-type", "application/json; charset=utf-8");
+        String loginResp = post("https://gate-nebula.737.com/account/user/detail",
+                loginBody.toString(), jsonHeaders);
+        JSONObject lr = new JSONObject(loginResp);
+        JSONObject data = lr.optJSONObject("data");
+        JSONObject user = data == null ? null : data.optJSONObject("user");
+        String userId = user == null ? "" : user.optString("user_id", "");
+        String openId = data == null ? "" : data.optString("open_id", "");
+        String unionId = data == null ? "" : data.optString("union_id", "");
+        if (lr.optInt("status", -1) != 0 || userId.isEmpty() || openId.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#nebulamy 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        String date = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(new Date());
+        String baseJson = "{\"action_code\":" + JSONObject.quote(action)
+                + ",\"action_finish_date\":" + JSONObject.quote(date)
+                + ",\"action_finish_channel\":" + JSONObject.quote(channel)
+                + ",\"open_id\":" + JSONObject.quote(openId)
+                + ",\"user_id\":" + JSONObject.quote(userId) + "}";
+        Map<String, Object> reportArgs = new LinkedHashMap<>(scope);
+        reportArgs.put("union_id", unionId);
+        reportArgs.put("open_id", openId);
+        reportArgs.put("action_code", action);
+        reportArgs.put("action_finish_date", date);
+        reportArgs.put("action_finish_channel", channel);
+        reportArgs.put("user_id", userId);
+        reportArgs.put("out_biz_no", md5(baseJson));
+        reportArgs.put("timestamp", System.currentTimeMillis() / 1000L);
+        JSONObject reportBody = nebulaMySign(reportArgs, meta.appKey);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post("https://api-combine.feiyu.com/v1/alipayMiniGame/behavior/report",
+                reportBody.toString(), jsonHeaders);
+        JSONObject rr = new JSONObject(resp);
+        boolean ok = rr.optInt("status", -1) == 0;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    private static Object parseNebulaChannelId(String channelId) {
+        try {
+            return Long.parseLong(channelId);
+        } catch (Throwable ignored) {
+            return channelId == null ? "" : channelId;
+        }
+    }
+
+    private static JSONObject nebulaMySign(Map<String, Object> args, String key) throws Exception {
+        Map<String, Object> t = new LinkedHashMap<>(args);
+        t.put("sign_type", "md5");
+        t.put("sign_nonce", randomNebulaNonce());
+        t.put("sign_version", "1.0");
+        java.util.List<String> keys = new java.util.ArrayList<>(t.keySet());
+        Collections.sort(keys);
+        StringBuilder raw = new StringBuilder();
+        for (String k : keys) {
+            Object v = t.get(k);
+            if (v == null) {
+                continue;
+            }
+            if (raw.length() > 0) {
+                raw.append('&');
+            }
+            raw.append(k).append('=');
+            if (v instanceof JSONObject || v instanceof JSONArray) {
+                raw.append(v);
+            } else {
+                raw.append(String.valueOf(v));
+            }
+        }
+        String sign = md5(nebulaEncodeUriComponent(raw.toString()) + "&" + key);
+        JSONObject jo = new JSONObject();
+        for (String k : keys) {
+            Object v = t.get(k);
+            if (v != null) {
+                jo.put(k, v);
+            }
+        }
+        jo.put("sign", sign);
+        return jo;
+    }
+
+    private static String nebulaEncodeUriComponent(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : s.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            char ch = (char) c;
+            boolean keep = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                    || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~';
+            if (keep) {
+                sb.append(ch);
+            } else {
+                sb.append('%').append(String.format("%02X", c));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String randomNebulaNonce() {
+        String chars = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678";
+        StringBuilder sb = new StringBuilder(8);
+        for (int i = 0; i < 8; i++) {
+            sb.append(chars.charAt(RANDOM.nextInt(chars.length())));
+        }
+        return sb.toString();
+    }
+
+    private static volatile String NEBULA_DEVICE_ID;
 
     /** cpchxapi：auth/login-ali 换 JWT → analytics/ali-report（Bearer 鉴权）。 */
     private static boolean reportCpchx(Meta meta, String appId, String action, String authCode,
