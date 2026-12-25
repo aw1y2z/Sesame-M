@@ -114,6 +114,7 @@ public final class GameVendorReporter {
                 case "nebula737": success = reportNebula(meta, action, authCode, headers); break;
                 case "nebulamy": success = reportNebulaMy(meta, appId, action, authCode); break;
                 case "mihuangame": success = reportMihuangame(meta, appId, action, authCode); break;
+                case "moxigame": success = reportMoxigame(meta, appId, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
                 case "dianli100": success = reportDianli100(meta, appId, action, authCode, headers); break;
@@ -694,7 +695,88 @@ public final class GameVendorReporter {
         return ok;
     }
 
-    /** mihuangame（赵云与阿斗）：sys/user/login 换 authentication → sys/alipay/submit。 */
+    /** moxigame（会员小庭院）：pay 中台登录 → 角色登录换 gameId/token → redirectAlipay。 */
+    private static boolean reportMoxigame(Meta meta, String appId, String action,
+                                          String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        Map<String, String> jsonHeaders = new LinkedHashMap<>();
+        jsonHeaders.put("Content-Type", "application/json; charset=utf-8");
+        JSONObject pay = new JSONObject();
+        pay.put("code", authCode);
+        pay.put("appid", appId);
+        String payResp = post("https://pay.moxigame.cn/auth/login", pay.toString(), jsonHeaders);
+        JSONObject pr = new JSONObject(payResp);
+        JSONObject middle = pr.optJSONObject("data");
+        if (pr.optInt("code", -1) != 0 || middle == null) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#moxigame 中台登录失败，响应=" + shorten(payResp));
+            return false;
+        }
+        String openId = "";
+        try {
+            Object inner = middle.opt("data");
+            JSONObject innerObj;
+            if (inner instanceof String) {
+                innerObj = new JSONObject((String) inner);
+            } else if (inner instanceof JSONObject) {
+                innerObj = (JSONObject) inner;
+            } else {
+                innerObj = null;
+            }
+            if (innerObj != null) {
+                JSONObject detail = innerObj.optJSONObject("detail");
+                if (detail != null && !detail.optString("unionid", "").isEmpty()) {
+                    openId = detail.optString("unionid");
+                } else {
+                    openId = innerObj.optString("uid", "");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (openId.isEmpty()) {
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        JSONObject role = new JSONObject();
+        role.put("middleLoginData", middle);
+        role.put("channel", channel);
+        role.put("gameId", openId);
+        role.put("entranceTags", new JSONObject());
+        role.put("reqIdx", 1);
+        role.put("targetServer", "onlineA");
+        role.put("clientVersion", "v2.47.0");
+        String roleResp = post("https://one-zfb-hy.moxigame.cn/hy-banhao-gameproxy/api/role/login",
+                role.toString(), jsonHeaders);
+        JSONObject rr = new JSONObject(roleResp);
+        JSONObject roleData = rr.optJSONObject("data");
+        String gameId = roleData == null ? "" : roleData.optString("gameId", "");
+        String token = roleData == null ? "" : roleData.optString("token", "");
+        if (rr.optInt("code", -1) != 200 || gameId.isEmpty() || token.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#moxigame 角色登录失败，响应=" + shorten(roleResp));
+            return false;
+        }
+        JSONObject report = new JSONObject();
+        report.put("reqIdx", 2);
+        report.put("gameId", gameId);
+        report.put("token", token);
+        report.put("targetServer", "onlineA");
+        report.put("clientVersion", "v2.47.0");
+        report.put("actionCode", action);
+        report.put("finishChannel", channel);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post("https://one-zfb-hy.moxigame.cn/xmty-hy-banhao-a/api/api/redirectAlipay",
+                report.toString(), jsonHeaders);
+        JSONObject json = new JSONObject(resp);
+        JSONObject data = json.optJSONObject("data");
+        boolean ok = json.optInt("code", -1) == 200 && data != null
+                && data.optString("code", "").equals("10000");
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    /** 米数，赵云与阿斗：sys/user/login 换 authentication → sys/alipay/submit。 */
     private static boolean reportMihuangame(Meta meta, String appId, String action,
                                             String authCode) throws Exception {
         if (authCode == null || authCode.isEmpty()) {
