@@ -1600,6 +1600,26 @@ public final class GameTask {
         return BY_APP_ID.get(appId);
     }
 
+    /** 按任务标题匹配已收录游戏（取标题中出现的最长游戏名，避免短名误配）。 */
+    public static GameTask matchByTitle(String title) {
+        if (title == null || title.isEmpty()) {
+            return null;
+        }
+        GameTask best = null;
+        int bestLen = 0;
+        for (GameTask g : BY_APP_ID.values()) {
+            String name = g.title;
+            if (name == null || name.isEmpty() || !title.contains(name)) {
+                continue;
+            }
+            if (name.length() > bestLen) {
+                best = g;
+                bestLen = name.length();
+            }
+        }
+        return best;
+    }
+
     public String getAppId() {
         return appId;
     }

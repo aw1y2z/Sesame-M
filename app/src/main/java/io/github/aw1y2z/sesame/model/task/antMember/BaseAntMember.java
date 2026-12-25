@@ -10,10 +10,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import io.github.aw1y2z.sesame.data.task.ModelTask;
 import io.github.aw1y2z.sesame.model.base.TaskCommon;
 import io.github.aw1y2z.sesame.model.extensions.ExtensionsHandle;
+import io.github.aw1y2z.sesame.model.task.antGame.GameTask;
 import io.github.aw1y2z.sesame.util.Log;
 import io.github.aw1y2z.sesame.util.MessageUtil;
 import io.github.aw1y2z.sesame.util.Status;
@@ -23,23 +26,27 @@ import io.github.aw1y2z.sesame.util.TimeUtil;
 import io.github.aw1y2z.sesame.util.idMap.UserIdMap;
 
 /**
- * 蚂蚁会员的公共基类：会员任务与会员广告任务共用一次列表取数，但各自独立分流、黑名单与限流状态。
+ * 蚂蚁会员的公共基类：会员任务统一处理赚积分主列表、限时福利浏览任务与广告任务（会员广告任务已合并）。
  */
 public abstract class BaseAntMember extends ModelTask {
 
     protected final String TAG = getClass().getSimpleName();
 
     private static final String AUX_TAG = "BaseAntMember";
+    private static final String LABEL = "会员任务";
+    private static final String SOURCE_MAIN = "main";
+    private static final String SOURCE_WELFARE = "welfare";
 
-    /** 列表结果进程内缓存：两类任务共享同一次取数，不重复请求 */
+    /** 列表结果进程内缓存：主列表与限时福利共享同一次取数 */
     private static final long CACHE_TTL_MS = 60_000L;
     /** 空列表后的短冷却：避免每轮空刷，但不整天锁死 */
     private static final long EMPTY_COOLDOWN_SEC = 600L;
+    /** 限时福利列表失败后的短冷却 */
+    private static final long WELFARE_COOLDOWN_SEC = 600L;
     /** 单任务失败或待确认后的冷却 */
     private static final long TASK_COOLDOWN_SEC = 1800L;
-    private static final int MAX_TASKS_PER_ROUND = 4;
-    private static final int MAX_AD_TASKS_PER_ROUND = 3;
     private static final int MAX_TIMES_PER_TASK = 3;
+    private static final int MAX_GAME_PASS_PER_TASK = 5;
     private static final int MAX_FETCH_FAILURES = 3;
     private static final int FETCH_COOLDOWN_SEC = 600;
 
@@ -48,8 +55,12 @@ public abstract class BaseAntMember extends ModelTask {
     private static final String INT_FETCH_FAIL = "MemberTaskV2::listFetchFailCount";
     private static final String INT_FETCH_COOLDOWN = "MemberTaskV2::listCooldownUntilSec";
     private static final String INT_EMPTY_COOLDOWN = "MemberTaskV2::emptyCooldownUntilSec";
+    private static final String INT_WELFARE_COOLDOWN = "MemberTaskV2::welfareCooldownUntilSec";
     private static final String KEY_TASK_COOLDOWN = "MemberTaskV2::taskCd::";
     private static final String KEY_AD_DONE = "MemberTaskV2::adDone::";
+
+    private static final Pattern PASS_COUNT_PATTERN =
+            Pattern.compile("(?:通过|通|过|闯)\\s*(\\d+)\\s*关");
 
     private static String cacheUid = "";
     private static long cacheAtMs = 0L;
@@ -63,7 +74,9 @@ public abstract class BaseAntMember extends ModelTask {
         String targetBusiness = "";
         String status = "";
         String pageMark = "";
+        String source = SOURCE_MAIN;
         boolean adTask;
+        boolean gameTask;
         int currentCount;
         int targetCount;
         int browseSeconds = 15;
@@ -80,7 +93,7 @@ public abstract class BaseAntMember extends ModelTask {
             return targetCount > 0 && currentCount >= targetCount;
         }
 
-        static TaskItem from(JSONObject t, boolean forceAd) {
+        static TaskItem from(JSONObject t, boolean forceAd, String source) {
             TaskItem it = new TaskItem();
             JSONObject cfg = taskConfig(t);
             String n = cfg == null ? "" : cfg.optString("name", "");
@@ -128,6 +141,9 @@ public abstract class BaseAntMember extends ModelTask {
             it.lightsAdExtMap = t.optJSONObject("lightsAdExtMap");
             JSONObject ext = t.optJSONObject("extInfo");
             it.pageMark = ext == null ? "" : ext.optString("pageMark", "");
+            String memberTaskType = ext == null ? "" : ext.optString("memberTaskType", "");
+            it.gameTask = "游戏任务".equals(memberTaskType);
+            it.source = source == null ? SOURCE_MAIN : source;
             return it;
         }
     }
@@ -146,7 +162,8 @@ public abstract class BaseAntMember extends ModelTask {
             if (item == null || (item.name.isEmpty() && item.configId.isEmpty())) {
                 return;
             }
-            String key = (item.adTask ? "ad|" : "n|") + (item.configId.isEmpty() ? item.name : item.configId);
+            String key = item.source + "|" + (item.adTask ? "ad|" : "n|")
+                    + (item.configId.isEmpty() ? item.name : item.configId);
             if (!seenKeys.add(key)) {
                 return;
             }
@@ -173,10 +190,6 @@ public abstract class BaseAntMember extends ModelTask {
             return (!configId.isEmpty() && historyDoneIds.contains(configId))
                     || (!name.isEmpty() && historyDoneNames.contains(name));
         }
-    }
-
-    private static String labelFor(boolean adOnly) {
-        return adOnly ? "会员广告任务" : "会员任务";
     }
 
     static JSONObject taskConfig(JSONObject task) {
@@ -215,23 +228,22 @@ public abstract class BaseAntMember extends ModelTask {
         return true;
     }
 
-    /** 会员任务/会员广告任务统一入口：两类共用列表取数，只处理各自类型的任务。 */
-    protected void runMemberTaskList(boolean adOnly, Set<String> blacklist) {
-        String label = labelFor(adOnly);
+    /** 会员任务统一入口：合并会员任务与广告任务，共用一次列表取数。 */
+    protected void runMemberTaskList(Set<String> blacklist) {
         ListResult res = fetchTaskList(false);
         if (res.risk) {
-            logOnceResult("memberv2::risk::" + label, label + "⏭️任务列表被平台限流，今日暂停");
+            logOnceResult("memberv2::risk", LABEL + "⏭️任务列表被平台限流，今日暂停");
             return;
         }
         if (res.failedAllDay) {
-            logOnceResult("memberv2::failall::" + label, label + "⏭️任务列表连续获取失败，今日暂停");
+            logOnceResult("memberv2::failall", LABEL + "⏭️任务列表连续获取失败，今日暂停");
             return;
         }
         if (!res.ok) {
             return;
         }
         try {
-            processTasks(res, adOnly, blacklist, label);
+            processTasks(res, blacklist);
         } catch (TaskCancelledException e) {
             throw e;
         } catch (Throwable t) {
@@ -239,8 +251,8 @@ public abstract class BaseAntMember extends ModelTask {
         }
     }
 
-    private void processTasks(ListResult res, boolean adOnly, Set<String> blacklist, String label) {
-        if (!adOnly) {
+    private void processTasks(ListResult res, Set<String> blacklist) {
+        if (!res.nonBrowseCategories.isEmpty()) {
             for (JSONObject category : res.nonBrowseCategories) {
                 try {
                     ExtensionsHandle.handleAlphaRequest("antMember", "doMoreTask", category);
@@ -252,50 +264,115 @@ public abstract class BaseAntMember extends ModelTask {
             }
         }
         long nowSec = System.currentTimeMillis() / 1000L;
-        List<TaskItem> todo = new ArrayList<>();
+        List<TaskItem> games = new ArrayList<>();
+        List<TaskItem> ads = new ArrayList<>();
+        List<TaskItem> mainBrowse = new ArrayList<>();
+        List<TaskItem> welfareBrowse = new ArrayList<>();
         for (TaskItem it : res.tasks) {
-            if (it.adTask != adOnly || it.name.isEmpty()) {
+            if (it.name.isEmpty()) {
                 continue;
             }
             if (blacklist != null && blacklist.contains(it.name)) {
-                logSkipOnce("memberv2::black::" + it.name, label + "⏭️跳过[" + it.name + "]#在黑名单");
+                logSkipOnce("memberv2::black::" + it.name, LABEL + "⏭️跳过[" + it.name + "]#在黑名单");
                 continue;
             }
             if (isDoneStatus(it.status) || it.isCountReached()) {
                 continue;
             }
-            if (adOnly && Status.hasFlagToday(KEY_AD_DONE + it.name)) {
+            if (isCooling(it, nowSec)) {
                 continue;
             }
-            if (!adOnly && !isBrowseBusiness(it.targetBusiness)) {
-                logSkipOnce("memberv2::biz::" + it.name, label + "⏭️跳过[" + it.name + "]#非浏览类任务");
-                continue;
-            }
-            if (Status.getIntFlagToday(KEY_TASK_COOLDOWN + it.name) > nowSec) {
-                continue;
-            }
-            todo.add(it);
-        }
-        int limit = adOnly ? MAX_AD_TASKS_PER_ROUND : MAX_TASKS_PER_ROUND;
-        if (todo.size() > limit) {
-            todo = new ArrayList<>(todo.subList(0, limit));
-        }
-        if (adOnly) {
-            for (TaskItem it : todo) {
-                if (Thread.currentThread().isInterrupted()) {
-                    return;
+            if (it.adTask) {
+                if (Status.hasFlagToday(KEY_AD_DONE + it.name)) {
+                    continue;
                 }
-                doAdTask(it, label);
+                ads.add(it);
+                continue;
             }
-            return;
+            if (it.gameTask) {
+                games.add(it);
+                continue;
+            }
+            if (!isBrowseBusiness(it.targetBusiness)) {
+                logSkipOnce("memberv2::biz::" + it.name, LABEL + "⏭️跳过[" + it.name + "]#非浏览类任务");
+                continue;
+            }
+            if (SOURCE_WELFARE.equals(it.source)) {
+                welfareBrowse.add(it);
+            } else {
+                mainBrowse.add(it);
+            }
         }
-        if (todo.isEmpty()) {
-            return;
-        }
-        if (!batchApply(todo, label)) {
-            return;
+        List<TaskItem> gameTodo = games;
+        List<TaskItem> adTodo = ads;
+        List<TaskItem> welfareTodo = welfareBrowse;
+        List<TaskItem> mainTodo = mainBrowse;
+
+        for (TaskItem it : adTodo) {
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            doAdTask(it, LABEL);
         }
         Map<TaskItem, Integer> submitted = new LinkedHashMap<>();
+        runMemberGameTasks(gameTodo, submitted, nowSec);
+        if (!welfareTodo.isEmpty() && batchApply(welfareTodo, LABEL)) {
+            runBrowseExec(welfareTodo, submitted, nowSec);
+        }
+        if (!mainTodo.isEmpty() && applyOneByOne(mainTodo, LABEL)) {
+            runBrowseExec(mainTodo, submitted, nowSec);
+        }
+        if (!submitted.isEmpty()) {
+            verifySubmitted(submitted);
+        }
+    }
+
+    private static boolean isCooling(TaskItem it, long nowSec) {
+        return Status.getIntFlagToday(KEY_TASK_COOLDOWN + it.name) > nowSec;
+    }
+
+    private void runMemberGameTasks(List<TaskItem> todo, Map<TaskItem, Integer> submitted, long nowSec) {
+        for (TaskItem it : todo) {
+            if (Thread.currentThread().isInterrupted() || Status.hasFlagToday(FLAG_LIST_RISK)) {
+                return;
+            }
+            GameTask game = GameTask.matchByTitle(it.name);
+            if (game == null) {
+                logSkipOnce("memberv2::gameUnknown::" + it.name, LABEL + "⏭️跳过[" + it.name + "]#未识别游戏");
+                setTaskCooldown(it.name, nowSec);
+                continue;
+            }
+            List<String> actions = GameTask.guessActions(game, it.name);
+            String action = actions != null && !actions.isEmpty() ? actions.get(0) : game.getAction();
+            if (action == null || action.isEmpty()) {
+                setTaskCooldown(it.name, nowSec);
+                continue;
+            }
+            int need = parsePassCount(it.name);
+            int done = 0;
+            for (int i = 0; i < need; i++) {
+                if (Thread.currentThread().isInterrupted() || Status.hasFlagToday(FLAG_LIST_RISK)) {
+                    break;
+                }
+                boolean ok = GameTask.reportSingleAction(game, null, action);
+                if (!ok) {
+                    break;
+                }
+                done++;
+                Log.i(TAG, LABEL + "游戏上报已提交[" + it.name + "](" + (i + 1) + "/" + need + ")");
+                if (i + 1 < need) {
+                    TimeUtil.sleep(1800L + (long) (Math.random() * 1200L));
+                }
+            }
+            if (done > 0) {
+                submitted.put(it, done);
+            } else {
+                setTaskCooldown(it.name, nowSec);
+            }
+        }
+    }
+
+    private void runBrowseExec(List<TaskItem> todo, Map<TaskItem, Integer> submitted, long nowSec) {
         for (TaskItem it : todo) {
             if (Status.hasFlagToday(FLAG_LIST_RISK)) {
                 break;
@@ -314,7 +391,7 @@ public abstract class BaseAntMember extends ModelTask {
                 }
                 String[] spec = splitBrowseBusiness(it.targetBusiness);
                 if (spec == null) {
-                    Log.i(TAG, label + "⏭️跳过[" + it.name + "]#浏览参数无效");
+                    Log.i(TAG, LABEL + "⏭️跳过[" + it.name + "]#浏览参数无效");
                     break;
                 }
                 JSONObject jo;
@@ -326,22 +403,22 @@ public abstract class BaseAntMember extends ModelTask {
                 }
                 if (isSuccess(jo)) {
                     done++;
-                    Log.i(TAG, label + "浏览上报已提交[" + it.name + "](" + (i + 1) + "/" + times + ")");
+                    Log.i(TAG, LABEL + "浏览上报已提交[" + it.name + "](" + (i + 1) + "/" + times + ")");
                     TimeUtil.sleep(500L);
                     continue;
                 }
                 if (isRiskControl(jo)) {
                     markRisk();
-                    logOnceResult("memberv2::risk::" + label, label + "⏭️任务上报被平台限流，今日暂停");
+                    logOnceResult("memberv2::risk", LABEL + "⏭️任务上报被平台限流，今日暂停");
                     aborted = true;
                     break;
                 }
                 if (MessageUtil.isRetryable(jo) || MessageUtil.isServerBusy(jo)) {
-                    Log.i(TAG, label + "⏭️上报暂不可用[" + it.name + "]");
+                    Log.i(TAG, LABEL + "⏭️上报暂不可用[" + it.name + "]");
                     setTaskCooldown(it.name, nowSec);
                     break;
                 }
-                Log.i(TAG, label + "⏭️上报未成功[" + it.name + "]#" + StringUtil.truncate(jo.toString(), 160));
+                Log.i(TAG, LABEL + "⏭️上报未成功[" + it.name + "]#" + StringUtil.truncate(jo.toString(), 160));
                 MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", it.name, jo);
                 setTaskCooldown(it.name, nowSec);
                 break;
@@ -352,9 +429,6 @@ public abstract class BaseAntMember extends ModelTask {
             if (aborted) {
                 break;
             }
-        }
-        if (!submitted.isEmpty()) {
-            verifySubmitted(submitted, label);
         }
     }
 
@@ -401,7 +475,7 @@ public abstract class BaseAntMember extends ModelTask {
             }
             if (isRiskControl(jo)) {
                 markRisk();
-                logOnceResult("memberv2::risk::" + label, label + "⏭️申请任务被平台限流，今日暂停");
+                logOnceResult("memberv2::risk", label + "⏭️申请任务被平台限流，今日暂停");
                 todo.clear();
                 return false;
             }
@@ -434,7 +508,7 @@ public abstract class BaseAntMember extends ModelTask {
                 }
                 if (isRiskControl(jo)) {
                     markRisk();
-                    logOnceResult("memberv2::risk::" + label, label + "⏭️申请任务被平台限流，今日暂停");
+                    logOnceResult("memberv2::risk", label + "⏭️申请任务被平台限流，今日暂停");
                     todo.clear();
                     return false;
                 }
@@ -456,10 +530,10 @@ public abstract class BaseAntMember extends ModelTask {
         return true;
     }
 
-    private void verifySubmitted(Map<TaskItem, Integer> submitted, String label) {
+    private void verifySubmitted(Map<TaskItem, Integer> submitted) {
         long nowSec = System.currentTimeMillis() / 1000L;
         if (Status.hasFlagToday(FLAG_LIST_RISK) || Status.hasFlagToday(FLAG_LIST_FAILED)) {
-            Log.i(TAG, label + "列表暂不可用，本轮上报结果留待下轮确认");
+            Log.i(TAG, LABEL + "列表暂不可用，本轮上报结果留待下轮确认");
             for (TaskItem it : submitted.keySet()) {
                 setTaskCooldown(it.name, nowSec);
             }
@@ -467,7 +541,7 @@ public abstract class BaseAntMember extends ModelTask {
         }
         ListResult res = fetchTaskList(true);
         if (!res.ok) {
-            Log.i(TAG, label + "回读列表失败，本轮上报结果留待下轮确认");
+            Log.i(TAG, LABEL + "回读列表失败，本轮上报结果留待下轮确认");
             for (TaskItem it : submitted.keySet()) {
                 setTaskCooldown(it.name, nowSec);
             }
@@ -476,21 +550,22 @@ public abstract class BaseAntMember extends ModelTask {
         for (Map.Entry<TaskItem, Integer> e : submitted.entrySet()) {
             TaskItem it = e.getKey();
             int times = e.getValue();
-            boolean allTimes = times >= it.remainingTimes();
+            boolean allTimes = it.gameTask || times >= it.remainingTimes();
             TaskItem now = res.findTask(it.configId, it.name);
             boolean confirmed;
             if (now != null) {
                 confirmed = now.isCountReached() || isDoneStatus(now.status);
             } else if (allTimes) {
-                // 任务消失：需有今日已完成历史，或回读列表非空（排除接口空结果误判完成）
                 confirmed = res.isHistoryDoneToday(it.configId, it.name) || !res.tasks.isEmpty();
             } else {
                 confirmed = false;
             }
             if (confirmed) {
-                Log.other(label + "🎖️完成[" + it.name + "]#获得[" + multiplyAward(it.awardPoint, times) + "积分]");
+                String reward = it.gameTask ? it.awardPoint
+                        : multiplyAward(it.awardPoint, times);
+                Log.other(LABEL + "🎖️完成[" + it.name + "]#获得[" + reward + "积分]");
             } else {
-                Log.i(TAG, label + "上报待服务端确认[" + it.name + "]");
+                Log.i(TAG, LABEL + "上报待服务端确认[" + it.name + "]");
                 if (now != null || allTimes) {
                     setTaskCooldown(it.name, nowSec);
                 }
@@ -518,7 +593,7 @@ public abstract class BaseAntMember extends ModelTask {
             if (!isSuccess(applyJo)) {
                 if (isRiskControl(applyJo)) {
                     markRisk();
-                    logOnceResult("memberv2::risk::" + label, label + "⏭️广告任务被平台限流，今日暂停");
+                    logOnceResult("memberv2::risk", label + "⏭️广告任务被平台限流，今日暂停");
                     return;
                 }
                 if (MessageUtil.isRetryable(applyJo) || MessageUtil.isServerBusy(applyJo)) {
@@ -544,7 +619,7 @@ public abstract class BaseAntMember extends ModelTask {
             if (!isSuccess(finishJo)) {
                 if (isRiskControl(finishJo)) {
                     markRisk();
-                    logOnceResult("memberv2::risk::" + label, label + "⏭️广告任务被平台限流，今日暂停");
+                    logOnceResult("memberv2::risk", label + "⏭️广告任务被平台限流，今日暂停");
                     return;
                 }
                 Log.i(TAG, label + "⏭️广告任务完成失败[" + it.name + "]#" + StringUtil.truncate(finishJo.toString(), 160));
@@ -591,27 +666,52 @@ public abstract class BaseAntMember extends ModelTask {
                     return cachedResult;
                 }
             }
-            JSONObject jo;
+            JSONObject mainJo;
             try {
-                jo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
+                mainJo = new JSONObject(AntMemberRpcCall.signPageTaskListV2());
             } catch (Throwable t) {
-                Log.err(TAG, "queryAllStatusTaskListV2 err:", t);
+                Log.err(TAG, "signPageTaskListV2 err:", t);
                 return force ? new ListResult() : handleFetchFailure("请求异常");
             }
             TimeUtil.sleep(500L);
-            if (isRiskControl(jo)) {
+            if (isRiskControl(mainJo)) {
                 markRisk();
                 ListResult r = new ListResult();
                 r.risk = true;
                 return r;
             }
-            if (!isSuccess(jo)) {
+            if (!isSuccess(mainJo)) {
                 return force ? new ListResult() : handleFetchFailure("接口返回失败");
             }
             if (Status.getIntFlagToday(INT_FETCH_FAIL) > 0) {
                 Status.setIntFlagToday(INT_FETCH_FAIL, 0);
             }
-            ListResult res = parseResult(jo);
+            ListResult res = parseResult(mainJo, SOURCE_MAIN);
+            long welfareUntil = Status.getIntFlagToday(INT_WELFARE_COOLDOWN);
+            if (welfareUntil <= now / 1000L) {
+                try {
+                    JSONObject welfareJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
+                    TimeUtil.sleep(400L);
+                    if (isRiskControl(welfareJo)) {
+                        Status.setIntFlagToday(INT_WELFARE_COOLDOWN,
+                                (int) (now / 1000L + WELFARE_COOLDOWN_SEC));
+                        logOnceResult("memberv2::welfareRisk", LABEL + "⏭️限时福利列表被平台限流，稍后重试");
+                    } else if (isSuccess(welfareJo)) {
+                        ListResult welfare = parseResult(welfareJo, SOURCE_WELFARE);
+                        for (TaskItem item : welfare.tasks) {
+                            res.addTask(item);
+                        }
+                        res.nonBrowseCategories.addAll(welfare.nonBrowseCategories);
+                    } else {
+                        Status.setIntFlagToday(INT_WELFARE_COOLDOWN,
+                                (int) (now / 1000L + WELFARE_COOLDOWN_SEC));
+                    }
+                } catch (Throwable t) {
+                    Log.err(TAG, "queryAllStatusTaskListV2 err:", t);
+                    Status.setIntFlagToday(INT_WELFARE_COOLDOWN,
+                            (int) (now / 1000L + WELFARE_COOLDOWN_SEC));
+                }
+            }
             cacheUid = uid;
             cacheAtMs = now;
             cachedResult = res;
@@ -637,22 +737,24 @@ public abstract class BaseAntMember extends ModelTask {
         return r;
     }
 
-    private ListResult parseResult(JSONObject jo) {
+    private ListResult parseResult(JSONObject jo, String source) {
         ListResult res = new ListResult();
         res.ok = true;
         try {
             JSONObject data = jo.optJSONObject("resultData");
             JSONObject root = data == null ? jo : data;
-            for (JSONArray cats : new JSONArray[]{
-                    root.optJSONArray("categoryTaskVOList"), root.optJSONArray("categoryTaskList"),
-                    jo.optJSONArray("categoryTaskVOList"), jo.optJSONArray("categoryTaskList")}) {
-                collectCategories(cats, res);
-            }
-            collectTaskArray(root.optJSONArray("taskProcessVOList"), res, false);
-            collectTaskArray(root.optJSONArray("availableTaskList"), res, false);
-            collectTaskArray(jo.optJSONArray("availableTaskList"), res, false);
-            collectTaskArray(root.optJSONArray("adTaskList"), res, true);
-            collectTaskArray(jo.optJSONArray("adTaskList"), res, true);
+            collectCategories(root.optJSONArray("categoryTaskList"), res, source);
+            collectCategories(root.optJSONArray("categoryTaskVOList"), res, source);
+            collectCategories(jo.optJSONArray("categoryTaskList"), res, source);
+            collectCategories(jo.optJSONArray("categoryTaskVOList"), res, source);
+            collectTaskArray(root.optJSONArray("taskProcessVOList"), res, false, source);
+            collectTaskArray(jo.optJSONArray("taskProcessVOList"), res, false, source);
+            collectTaskArray(root.optJSONArray("availableTaskList"), res, false, source);
+            collectTaskArray(jo.optJSONArray("availableTaskList"), res, false, source);
+            collectTaskArray(root.optJSONArray("adTaskList"), res, true, source);
+            collectTaskArray(jo.optJSONArray("adTaskList"), res, true, source);
+            collectTaskArray(root.optJSONArray("adFixedPositionList"), res, true, source);
+            collectTaskArray(jo.optJSONArray("adFixedPositionList"), res, true, source);
             String today = todayPrefix();
             long dayStart = todayStartMillis(today);
             collectHistoryDone(root.optJSONArray("taskHistoryVOList"), res, today, dayStart);
@@ -662,6 +764,256 @@ public abstract class BaseAntMember extends ModelTask {
             res.ok = false;
         }
         return res;
+    }
+
+    private static void collectCategories(JSONArray cats, ListResult res, String source) {
+        if (cats == null) {
+            return;
+        }
+        for (int i = 0; i < cats.length(); i++) {
+            JSONObject cat = cats.optJSONObject(i);
+            if (cat == null) {
+                continue;
+            }
+            String type = cat.optString("type", "");
+            if (!type.isEmpty() && !"BROWSE".equals(type)) {
+                res.nonBrowseCategories.add(cat);
+            }
+            collectTaskArray(cat.optJSONArray("taskProcessVOList"), res, false, source);
+            collectTaskArray(cat.optJSONArray("taskList"), res, false, source);
+            collectTaskArray(cat.optJSONArray("taskVOList"), res, false, source);
+        }
+    }
+
+    private static void collectTaskArray(JSONArray arr, ListResult res, boolean forceAd, String source) {
+        if (arr == null) {
+            return;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject t = arr.optJSONObject(i);
+            if (t == null) {
+                continue;
+            }
+            res.addTask(TaskItem.from(t, forceAd, source));
+        }
+    }
+
+    /** 从响应里收集任务名称候选：广告任务归广告候选，其余归普通候选；只提供候选项，不改黑名单。 */
+    static void collectCandidateNames(JSONObject jo, Set<String> normalNames, Set<String> adNames) {
+        if (jo == null || normalNames == null || adNames == null) {
+            return;
+        }
+        try {
+            JSONObject data = jo.optJSONObject("resultData");
+            JSONObject root = data == null ? jo : data;
+            List<JSONArray> arrays = new ArrayList<>();
+            arrays.add(root.optJSONArray("taskProcessVOList"));
+            arrays.add(root.optJSONArray("availableTaskList"));
+            arrays.add(jo.optJSONArray("availableTaskList"));
+            arrays.add(root.optJSONArray("adTaskList"));
+            arrays.add(jo.optJSONArray("adTaskList"));
+            arrays.add(root.optJSONArray("adFixedPositionList"));
+            arrays.add(jo.optJSONArray("adFixedPositionList"));
+            arrays.add(root.optJSONArray("taskHistoryVOList"));
+            arrays.add(jo.optJSONArray("taskHistoryList"));
+            arrays.add(root.optJSONArray("categoryTaskVOList"));
+            arrays.add(root.optJSONArray("categoryTaskList"));
+            arrays.add(jo.optJSONArray("categoryTaskVOList"));
+            arrays.add(jo.optJSONArray("categoryTaskList"));
+            for (JSONArray arr : arrays) {
+                collectCandidateFromArray(arr, normalNames, adNames);
+            }
+        } catch (Throwable t) {
+            Log.err(AUX_TAG, "collectCandidateNames err:", t);
+        }
+    }
+
+    private static void collectCandidateFromArray(JSONArray arr, Set<String> normalNames, Set<String> adNames) {
+        if (arr == null) {
+            return;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) {
+                continue;
+            }
+            if (o.has("taskList") || o.has("taskVOList")
+                    || (o.has("taskProcessVOList") && taskConfig(o) == null)) {
+                collectCandidateFromArray(o.optJSONArray("taskList"), normalNames, adNames);
+                collectCandidateFromArray(o.optJSONArray("taskVOList"), normalNames, adNames);
+                collectCandidateFromArray(o.optJSONArray("taskProcessVOList"), normalNames, adNames);
+                continue;
+            }
+            JSONObject cfg = taskConfig(o);
+            if (cfg == null) {
+                continue;
+            }
+            String n = cfg.optString("name", "");
+            if (n.isEmpty()) {
+                n = cfg.optString("title", "");
+            }
+            n = n == null ? "" : n.trim();
+            if (n.isEmpty()) {
+                continue;
+            }
+            if (isAdTask(o)) {
+                adNames.add(n);
+            } else {
+                normalNames.add(n);
+            }
+        }
+    }
+
+    private static String awardPointOf(JSONObject cfg) {
+        if (cfg == null) {
+            return "";
+        }
+        JSONObject awardParam = cfg.optJSONObject("awardParam");
+        if (awardParam != null) {
+            return awardParam.optString("awardParamPoint", "");
+        }
+        JSONArray stages = cfg.optJSONArray("stageVOList");
+        if (stages != null && stages.length() > 0) {
+            JSONObject stage = stages.optJSONObject(0);
+            if (stage != null) {
+                JSONObject p = stage.optJSONObject("awardParam");
+                if (p != null) {
+                    return p.optString("awardParamPoint", "");
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String targetBusinessOf(JSONObject t, JSONObject cfg) {
+        JSONArray arr = t.optJSONArray("targetBusiness");
+        if (arr == null || arr.length() == 0) {
+            arr = cfg == null ? null : cfg.optJSONArray("targetBusiness");
+        }
+        if (arr != null && arr.length() > 0) {
+            return arr.optString(0, "");
+        }
+        String s = t.optString("targetBusiness", "");
+        if (s.isEmpty() && cfg != null) {
+            s = cfg.optString("targetBusiness", "");
+        }
+        return s == null ? "" : s;
+    }
+
+    private static int parseIntValue(Object v) {
+        if (v == null) {
+            return 0;
+        }
+        if (v instanceof Number) {
+            return ((Number) v).intValue();
+        }
+        try {
+            String s = String.valueOf(v).trim();
+            if (s.isEmpty()) {
+                return 0;
+            }
+            return (int) Double.parseDouble(s);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int parseIntSafe(String s) {
+        try {
+            return Integer.parseInt(s == null ? "" : s.trim());
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int parsePassCount(String title) {
+        if (title == null || title.isEmpty()) {
+            return 1;
+        }
+        Matcher m = PASS_COUNT_PATTERN.matcher(title);
+        if (m.find()) {
+            try {
+                int n = Integer.parseInt(m.group(1));
+                if (n >= 1) {
+                    return Math.min(n, MAX_GAME_PASS_PER_TASK);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return 1;
+    }
+
+    private static boolean isBrowseBusiness(String tb) {
+        return tb != null && tb.startsWith("BROWSE#") && tb.split("#").length >= 2;
+    }
+
+    /** 返回 {bizParam, bizSubType}，参数顺序与原浏览任务上报一致。 */
+    private static String[] splitBrowseBusiness(String tb) {
+        if (tb == null) {
+            return null;
+        }
+        String[] p = tb.split("#");
+        if (p.length < 2 || !"BROWSE".equals(p[0])) {
+            return null;
+        }
+        if (p.length > 2) {
+            return new String[]{p[2], p[1]};
+        }
+        return new String[]{p[1], p[0]};
+    }
+
+    private static boolean isDoneStatus(String status) {
+        return status.endsWith("AWARDED") || status.endsWith("FINISHED") || status.endsWith("RECEIVED")
+                || status.endsWith("COMPLETED") || status.endsWith("EXPIRED");
+    }
+
+    private static JSONObject resultMapOf(JSONObject jo) {
+        if (jo == null) {
+            return null;
+        }
+        JSONObject data = jo.optJSONObject("resultData");
+        JSONObject map = data == null ? null : data.optJSONObject("resultMap");
+        if (map == null) {
+            map = jo.optJSONObject("resultMap");
+        }
+        return map;
+    }
+
+    static boolean isSuccess(JSONObject jo) {
+        if (jo == null || isRiskControl(jo)) {
+            return false;
+        }
+        String rc = jo.optString("resultCode", "").trim();
+        if ("SUCCESS".equalsIgnoreCase(rc) || "100000000".equals(rc) || "100".equals(rc) || "200".equals(rc)) {
+            return true;
+        }
+        if ("100000000".equals(jo.optString("code", "").trim())) {
+            return true;
+        }
+        if (jo.optBoolean("success")) {
+            return true;
+        }
+        if (jo.has("error") && !jo.optString("error", "").isEmpty()) {
+            return false;
+        }
+        return jo.has("resultData")
+                || jo.has("availableTaskList") || jo.has("taskProcessVOList")
+                || jo.has("categoryTaskVOList") || jo.has("categoryTaskList")
+                || jo.has("taskHistoryList") || jo.has("taskHistoryVOList");
+    }
+
+    static boolean isRiskControl(JSONObject jo) {
+        if (jo == null) {
+            return false;
+        }
+        for (String field : new String[]{"error", "errorTip", "code", "resultCode", "errorCode"}) {
+            if ("1009".equals(jo.optString(field, "").trim())) {
+                return true;
+            }
+        }
+        String msg = jo.optString("errorMessage", "") + jo.optString("desc", "")
+                + jo.optString("resultDesc", "");
+        return msg.contains("人气太旺") || msg.contains("操作频繁") || msg.contains("访问过于频繁");
     }
 
     private static String todayPrefix() {
@@ -748,234 +1100,6 @@ public abstract class BaseAntMember extends ModelTask {
             ms *= 1000L;
         }
         return ms >= start && ms < end;
-    }
-
-    private static void collectCategories(JSONArray cats, ListResult res) {
-        if (cats == null) {
-            return;
-        }
-        for (int i = 0; i < cats.length(); i++) {
-            JSONObject cat = cats.optJSONObject(i);
-            if (cat == null) {
-                continue;
-            }
-            String type = cat.optString("type", "");
-            if (!"BROWSE".equals(type)) {
-                res.nonBrowseCategories.add(cat);
-            }
-            collectTaskArray(cat.optJSONArray("taskList"), res, false);
-            collectTaskArray(cat.optJSONArray("taskVOList"), res, false);
-        }
-    }
-
-    private static void collectTaskArray(JSONArray arr, ListResult res, boolean forceAd) {
-        if (arr == null) {
-            return;
-        }
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject t = arr.optJSONObject(i);
-            if (t == null) {
-                continue;
-            }
-            res.addTask(TaskItem.from(t, forceAd));
-        }
-    }
-
-    /** 从响应里收集任务名称候选：广告任务归广告候选，其余归普通候选；只提供候选项，不改黑名单。 */
-    static void collectCandidateNames(JSONObject jo, Set<String> normalNames, Set<String> adNames) {
-        if (jo == null || normalNames == null || adNames == null) {
-            return;
-        }
-        try {
-            JSONObject data = jo.optJSONObject("resultData");
-            JSONObject root = data == null ? jo : data;
-            List<JSONArray> arrays = new ArrayList<>();
-            arrays.add(root.optJSONArray("taskProcessVOList"));
-            arrays.add(root.optJSONArray("availableTaskList"));
-            arrays.add(jo.optJSONArray("availableTaskList"));
-            arrays.add(root.optJSONArray("adTaskList"));
-            arrays.add(jo.optJSONArray("adTaskList"));
-            arrays.add(root.optJSONArray("taskHistoryVOList"));
-            arrays.add(jo.optJSONArray("taskHistoryList"));
-            arrays.add(root.optJSONArray("categoryTaskVOList"));
-            arrays.add(root.optJSONArray("categoryTaskList"));
-            arrays.add(jo.optJSONArray("categoryTaskVOList"));
-            arrays.add(jo.optJSONArray("categoryTaskList"));
-            for (JSONArray arr : arrays) {
-                collectCandidateFromArray(arr, normalNames, adNames);
-            }
-        } catch (Throwable t) {
-            Log.err(AUX_TAG, "collectCandidateNames err:", t);
-        }
-    }
-
-    private static void collectCandidateFromArray(JSONArray arr, Set<String> normalNames, Set<String> adNames) {
-        if (arr == null) {
-            return;
-        }
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject o = arr.optJSONObject(i);
-            if (o == null) {
-                continue;
-            }
-            if (o.has("taskList") || o.has("taskVOList")) {
-                collectCandidateFromArray(o.optJSONArray("taskList"), normalNames, adNames);
-                collectCandidateFromArray(o.optJSONArray("taskVOList"), normalNames, adNames);
-                continue;
-            }
-            JSONObject cfg = taskConfig(o);
-            if (cfg == null) {
-                continue;
-            }
-            String n = cfg.optString("name", "");
-            if (n.isEmpty()) {
-                n = cfg.optString("title", "");
-            }
-            n = n == null ? "" : n.trim();
-            if (n.isEmpty()) {
-                continue;
-            }
-            if (isAdTask(o)) {
-                adNames.add(n);
-            } else {
-                normalNames.add(n);
-            }
-        }
-    }
-
-    private static String awardPointOf(JSONObject cfg) {
-        if (cfg == null) {
-            return "";
-        }
-        JSONObject awardParam = cfg.optJSONObject("awardParam");
-        if (awardParam != null) {
-            return awardParam.optString("awardParamPoint", "");
-        }
-        JSONArray stages = cfg.optJSONArray("stageVOList");
-        if (stages != null && stages.length() > 0) {
-            JSONObject stage = stages.optJSONObject(0);
-            if (stage != null) {
-                JSONObject p = stage.optJSONObject("awardParam");
-                if (p != null) {
-                    return p.optString("awardParamPoint", "");
-                }
-            }
-        }
-        return "";
-    }
-
-    private static String targetBusinessOf(JSONObject t, JSONObject cfg) {
-        JSONArray arr = t.optJSONArray("targetBusiness");
-        if (arr == null || arr.length() == 0) {
-            arr = cfg == null ? null : cfg.optJSONArray("targetBusiness");
-        }
-        if (arr != null && arr.length() > 0) {
-            return arr.optString(0, "");
-        }
-        String s = t.optString("targetBusiness", "");
-        if (s.isEmpty() && cfg != null) {
-            s = cfg.optString("targetBusiness", "");
-        }
-        return s == null ? "" : s;
-    }
-
-    private static int parseIntValue(Object v) {
-        if (v == null) {
-            return 0;
-        }
-        if (v instanceof Number) {
-            return ((Number) v).intValue();
-        }
-        try {
-            String s = String.valueOf(v).trim();
-            if (s.isEmpty()) {
-                return 0;
-            }
-            return (int) Double.parseDouble(s);
-        } catch (Throwable ignored) {
-            return 0;
-        }
-    }
-
-    private static int parseIntSafe(String s) {
-        try {
-            return Integer.parseInt(s == null ? "" : s.trim());
-        } catch (Throwable ignored) {
-            return 0;
-        }
-    }
-
-    private static boolean isBrowseBusiness(String tb) {
-        return tb != null && tb.startsWith("BROWSE#") && tb.split("#").length >= 2;
-    }
-
-    /** 返回 {bizParam, bizSubType}，参数顺序与原浏览任务上报一致。 */
-    private static String[] splitBrowseBusiness(String tb) {
-        if (tb == null) {
-            return null;
-        }
-        String[] p = tb.split("#");
-        if (p.length < 2 || !"BROWSE".equals(p[0])) {
-            return null;
-        }
-        if (p.length > 2) {
-            return new String[]{p[2], p[1]};
-        }
-        return new String[]{p[1], p[0]};
-    }
-
-    private static boolean isDoneStatus(String status) {
-        return status.endsWith("AWARDED") || status.endsWith("FINISHED") || status.endsWith("RECEIVED")
-                || status.endsWith("COMPLETED") || status.endsWith("EXPIRED");
-    }
-
-    private static JSONObject resultMapOf(JSONObject jo) {
-        if (jo == null) {
-            return null;
-        }
-        JSONObject data = jo.optJSONObject("resultData");
-        JSONObject map = data == null ? null : data.optJSONObject("resultMap");
-        if (map == null) {
-            map = jo.optJSONObject("resultMap");
-        }
-        return map;
-    }
-
-    static boolean isSuccess(JSONObject jo) {
-        if (jo == null || isRiskControl(jo)) {
-            return false;
-        }
-        String rc = jo.optString("resultCode", "").trim();
-        if ("SUCCESS".equalsIgnoreCase(rc) || "100000000".equals(rc) || "100".equals(rc) || "200".equals(rc)) {
-            return true;
-        }
-        if ("100000000".equals(jo.optString("code", "").trim())) {
-            return true;
-        }
-        if (jo.optBoolean("success")) {
-            return true;
-        }
-        if (jo.has("error") && !jo.optString("error", "").isEmpty()) {
-            return false;
-        }
-        return jo.has("resultData")
-                || jo.has("availableTaskList") || jo.has("taskProcessVOList")
-                || jo.has("categoryTaskVOList") || jo.has("categoryTaskList")
-                || jo.has("taskHistoryList") || jo.has("taskHistoryVOList");
-    }
-
-    static boolean isRiskControl(JSONObject jo) {
-        if (jo == null) {
-            return false;
-        }
-        for (String field : new String[]{"error", "errorTip", "code", "resultCode", "errorCode"}) {
-            if ("1009".equals(jo.optString(field, "").trim())) {
-                return true;
-            }
-        }
-        String msg = jo.optString("errorMessage", "") + jo.optString("desc", "")
-                + jo.optString("resultDesc", "");
-        return msg.contains("人气太旺") || msg.contains("操作频繁") || msg.contains("访问过于频繁");
     }
 
     private static void markRisk() {

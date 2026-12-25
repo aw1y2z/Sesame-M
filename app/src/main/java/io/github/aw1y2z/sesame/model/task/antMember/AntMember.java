@@ -184,7 +184,15 @@ public class AntMember extends BaseAntMember {
                         Status.flagToday("MemberTask::queryPointCertDone");
                     }
                 }
-                runMemberTaskList(false, AntMemberTaskList.getValue());
+                // 会员任务与会员广告任务合并：广告黑名单条目一并生效，广告任务并入统一任务处理
+                Set<String> memberBlacklist = new LinkedHashSet<>();
+                if (AntMemberTaskList.getValue() != null) {
+                    memberBlacklist.addAll(AntMemberTaskList.getValue());
+                }
+                if (AntMemberAdTaskList.getValue() != null) {
+                    memberBlacklist.addAll(AntMemberAdTaskList.getValue());
+                }
+                runMemberTaskList(memberBlacklist);
             }
             if (enableAdTask.getValue()) {
                 if (AutoAntMemberAdTaskList.getValue()) {
@@ -200,8 +208,6 @@ public class AntMember extends BaseAntMember {
                     whiteList.add("攒积分");
                     MessageUtil.syncTaskBlackList("会员广告任务", "AntMemberAdTaskList", blackList, whiteList, AntMemberAdTaskList);
                 }
-                // 广告任务：复用列表取数结果(共享缓存)，只处理广告类任务
-                runMemberTaskList(true, AntMemberAdTaskList.getValue());
             }
             
             if (!Status.hasFlagToday("MemberTask::memberPointExchangeBenefitDone")) {
@@ -297,7 +303,17 @@ public class AntMember extends BaseAntMember {
                 while (hasNextPage);
                 
                 // 新接口为主、旧接口兼容兜底；只补候选，不改已选黑名单
+                Set<String> normalNames = new LinkedHashSet<>();
+                Set<String> adNames = new LinkedHashSet<>();
                 JSONObject taskListJo = null;
+                try {
+                    taskListJo = new JSONObject(AntMemberRpcCall.signPageTaskListV2());
+                } catch (Throwable ignored) {
+                }
+                if (BaseAntMember.isSuccess(taskListJo)) {
+                    BaseAntMember.collectCandidateNames(taskListJo, normalNames, adNames);
+                }
+                taskListJo = null;
                 try {
                     taskListJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
                 } catch (Throwable ignored) {
@@ -309,15 +325,14 @@ public class AntMember extends BaseAntMember {
                     }
                 }
                 if (BaseAntMember.isSuccess(taskListJo)) {
-                    Set<String> normalNames = new LinkedHashSet<>();
-                    Set<String> adNames = new LinkedHashSet<>();
                     BaseAntMember.collectCandidateNames(taskListJo, normalNames, adNames);
-                    for (String name : normalNames) {
-                        AntMemberTaskListMap.add(name, name);
-                    }
-                    for (String name : adNames) {
-                        AntMemberAdTaskListMap.add(name, name);
-                    }
+                }
+                for (String name : normalNames) {
+                    AntMemberTaskListMap.add(name, name);
+                }
+                for (String name : adNames) {
+                    AntMemberTaskListMap.add(name, name);
+                    AntMemberAdTaskListMap.add(name, name);
                 }
                 
                 //保存任务到配置文件

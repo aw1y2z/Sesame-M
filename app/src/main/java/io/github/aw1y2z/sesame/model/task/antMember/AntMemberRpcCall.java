@@ -53,6 +53,14 @@ public class AntMemberRpcCall {
         return ApplicationHook.requestString("alipay.antmember.biz.rpc.membertask.h5.queryAllStatusTaskList", args);
     }
 
+    /** 官方新版赚积分/签到领积分任务列表：一次返回全量任务池（resultData.categoryTaskList）。 */
+    public static String signPageTaskListV2() {
+        String args = "[{\"pageNo\":1,\"pageSize\":8,\"source\":\"index\",\"sourceInfo\":\"index\","
+                + "\"sourcePassMap\":{\"innerSource\":\"\",\"source\":\"myTab\",\"unid\":\"\"},"
+                + "\"switchNormal\":true,\"taskTopConfigId\":\"\"}]";
+        return ApplicationHook.requestString("com.alipay.amic.memtask.h5.MemTaskListQueryFacade.signPageTaskList", args);
+    }
+
     /** 官方新版会员任务列表：响应数据在 resultData.taskProcessVOList / taskHistoryVOList。 */
     public static String queryAllStatusTaskListV2() {
         String args = "[{\"source\":\"signInAd\"}]";
