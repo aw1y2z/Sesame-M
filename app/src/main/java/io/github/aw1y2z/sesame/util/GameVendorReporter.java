@@ -386,6 +386,15 @@ public final class GameVendorReporter {
         String resp = postForm("https://" + reportHost + "/ajax/user_action_submit.php", submit, headers);
         // 成功格式 {"code":"10000","msg":"Success"}（code 是字符串）
         boolean ok = new JSONObject(resp).optString("code").equals("10000");
+        // 动作只是记账，厂商要收到玩家上线/回流信号才把进度回传支付宝
+        if (ok) {
+            try {
+                String uid = URLEncoder.encode(openId, "UTF-8");
+                request("GET", "https://server8.haligame.com:39110/get_user_data?uid=" + uid, "", headers);
+                request("GET", "https://zfbu2.haligame.com:39003/player_return?uid=" + uid, "", headers);
+            } catch (Throwable ignored) {
+            }
+        }
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败"));
         return ok;
     }
