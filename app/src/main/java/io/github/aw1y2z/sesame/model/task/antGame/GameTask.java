@@ -66,6 +66,10 @@ public final class GameTask {
         }
     }
 
+    /** 会员/乐园任务标题里的游戏名提取：玩X通过/通关... */
+    private static final java.util.regex.Pattern GAME_NAME_PATTERN =
+            java.util.regex.Pattern.compile("玩([^，。]{2,10}?)(?:通过|通关|完成|击杀|消灭|升级|招募|闯|主线|即可|得)");
+
     /** 预置映射资源路径（src/main/resources/game/ 打进 APK，Xposed 下模块 ClassLoader 可读） */
     private static final String RES_GAMES = "game/games.json";
     private static final String RES_GAME_IDS = "game/game_ids.json";
@@ -1152,12 +1156,13 @@ public final class GameTask {
             String indexed = INDEX.get(appId);
             String name = indexed != null && !indexed.isEmpty()
                     ? indexed
-                    : title.replaceAll("^去?玩", "").trim();
+                    : extractGameNameFromTitle(title);
             abbr = HanziToPinyin.initials(name);
         }
         if (abbr.isEmpty()) {
             return null;
         }
+        // 授权码未取回时不能发探测，也不能落「缺参数」当日标记，否则当日不再重试
         String authCode = AuthCodeHelper.getAuthCode(appId);
         if (authCode == null) {
             Log.record("游戏任务⏳[" + title + "]等待授权码");
@@ -1188,7 +1193,7 @@ public final class GameTask {
         String revenue = REVENUE_INDEX.get(appId);
         for (String vendor : new String[]{"hnycgames", "cpchxapi", "dianli100", "dianwanshidai", "tanwan"}) {
             if (!probeBlindVendor(vendor, appId, channel, abbr, authCode)) {
-                            continue;
+                continue;
             }
             String action = guessAction(abbr, title);
             GameTask task = new GameTask(title, appId, "", action,
@@ -1203,6 +1208,21 @@ public final class GameTask {
         recordMissing(appId, title, revenue, abbr);
         Status.flagToday(flag);
         return null;
+    }
+
+    /** 从任务标题提取游戏名：优先「玩X通过/通关...」中的 X，否则去掉前缀与关卡/任务描述。 */
+    private static String extractGameNameFromTitle(String title) {
+        if (title == null || title.isEmpty()) {
+            return "";
+        }
+        String t = title.trim();
+        java.util.regex.Matcher m = GAME_NAME_PATTERN.matcher(t);
+        if (m.find()) {
+            return m.group(1).trim();
+        }
+        String s = t.replaceAll("^去?玩", "")
+                .replaceAll("(?:通过|通关|完成|击杀|消灭|升级|招募|闯|主线|即可|得).*$", "").trim();
+        return s.isEmpty() ? t : s;
     }
 
     /** 记录未识别游戏供人工补 per-game 参数（reportHost/path/bgid 等只在游戏加密请求内，模块现有通道取不到） */
@@ -1501,6 +1521,9 @@ public final class GameTask {
     private static GameTask tryDeriveGid(String appId, String channel, String action,
                                          String title, String authCode) {
         try {
+            if (authCode == null || authCode.isEmpty()) {
+                return null;
+            }
             String first = action.split("_")[0];
             if (first.isEmpty()) {
                 return null;

@@ -119,6 +119,7 @@
     {"title":"森林小车车","appId":"2060170000363691","gid":"zfb_slxcc","action":"slxcc_game_kaiche_every_10","channel":"lianyun_senlin_leyuan","version":"1.0.1","perEgg":3,"sdk":"aslk2018"},
     {"title":"森林救援队","appId":"2021005113684028","gid":"zfb_sljydx","action":"sljyd_game_xiaochu_every_10","channel":"lianyun_senlin_leyuan","version":"1.0.1","perEgg":3,"sdk":"aslk2018"},
     {"title":"欢乐战三国","appId":"2060170000401223","action":"hlzsg_game_zhanyi_every_1","channel":"lianyun_senlin_leyuan","sdk":"awsdk","params":{"awAppId":"hiis7zq603r8f60x","channelId":"sdk3000092000","packageName":"com.awsdk.hlzsg.zfb"},"actions":["hlzsg_game_zhanyi_every_1"]},
-    {"title":"不良人破局","appId":"2021006102645225","action":"blrpj_game_zhaomu_every_10","channel":"lianyun_senlin_leyuan","sdk":"huanyou7","params":{"appId":"23","channelId":"23031","appKey":"WVJoPlne1LFJDKVIIPC2YLoPWr"},"actions":["blrpj_game_zhaomu_every_10"]}
+    {"title":"不良人破局","appId":"2021006102645225","action":"blrpj_game_zhaomu_every_10","channel":"lianyun_senlin_leyuan","sdk":"huanyou7","params":{"appId":"23","channelId":"23031","appKey":"WVJoPlne1LFJDKVIIPC2YLoPWr"},"actions":["blrpj_game_zhaomu_every_10"]},
+    {"title":"会员挪小羊","appId":"2021005161639016","action":"hynxy_game_pass_every_1","channel":"alipaymemberjifenrenwu","version":"359","sdk":"lieyou","params":{"host":"https://aam.igame58.com","umid":"68764064bc47b67d83b14460"}}
   ]
 }

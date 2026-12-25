@@ -124,6 +124,7 @@ public final class GameVendorReporter {
                 case "qmhd87": success = reportQmhd87(meta, appId, action, authCode, headers); break;
                 case "lumosfun": success = reportLumosfun(meta, appId, action, authCode, headers); break;
                 case "tanwan": success = reportTanwan(meta, appId, action, authCode, headers); break;
+                case "lieyou": success = reportLieyou(meta, appId, action, authCode, headers); break;
                 case "awsdk": success = reportAwSdk(meta, appId, action, authCode, headers); break;
                 case "huanyou7": success = reportHuanyou7(meta, appId, action, authCode, headers); break;
                 default:
@@ -161,8 +162,10 @@ public final class GameVendorReporter {
             body.put("pf", "zfb");
             body.put("version", "1.0.0");
             body.put("gid", gid);
+            Map<String, String> probeHeaders = new LinkedHashMap<>();
+            probeHeaders.put("alipayMiniMark", AlipayMiniMarkHelper.getAlipayMiniMark(appId, "1.0.0"));
             String resp = probeSend("https://gamesapi2.aslk2018.com/v2/game/login", body.toString(),
-                    "application/json", appId, false, null);
+                    "application/json", appId, false, probeHeaders);
             if (!resp.contains("\"code\":1")) {
                 Log.debug("gid探测⏭️[" + appId + "][" + gid + "]" + shorten(resp));
                 return null;
@@ -443,6 +446,50 @@ public final class GameVendorReporter {
             reqHeaders.put("Authorization", "Bearer " + token);
         }
         return post(url + "?nonce=" + nonce + "&timestamp=" + timestamp, bodyStr, reqHeaders);
+    }
+
+    /** lieyou（乐游/igame58）：getOpenId?code= 换 openid → ali/action/submit 上报 behaviour。 */
+    private static boolean reportLieyou(Meta meta, String appId, String action, String authCode,
+                                        Map<String, String> headers) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String host = paramOr(appId, "host", "https://aam.igame58.com");
+        String umid = paramOr(appId, "umid", "");
+        Map<String, String> loginHeaders = new LinkedHashMap<>();
+        loginHeaders.put("umid", umid);
+        loginHeaders.put("channel", "zhifubao");
+        loginHeaders.put("platform", "1");
+        String openResp = request("GET", host + "/mini/three/getOpenId?code="
+                + URLEncoder.encode(authCode, "UTF-8"), "", loginHeaders);
+        String openId = findString(openResp, "open_id", "openId", "openid");
+        if (openId.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#lieyou 未取到 openid，响应=" + shorten(openResp));
+            return false;
+        }
+        JSONObject body = new JSONObject();
+        body.put("actionCode", action);
+        body.put("actionFinishChannel", meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel);
+        Map<String, String> submitHeaders = new LinkedHashMap<>(headers);
+        submitHeaders.put("Content-Type", "application/json; charset=utf-8");
+        submitHeaders.put("Cache-Control", "no-cache");
+        submitHeaders.put("channel", "zhifubao");
+        submitHeaders.put("platform", "1");
+        submitHeaders.put("umid", umid);
+        submitHeaders.put("openid", openId);
+        submitHeaders.put("versionCode", meta.version == null ? "" : meta.version);
+        submitHeaders.put("language", "zh_CN");
+        submitHeaders.put("h5Support", "1");
+        submitHeaders.put("device", "{}");
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post(host + "/mini/three/ali/action/submit", body.toString(), submitHeaders);
+        JSONObject json = new JSONObject(resp);
+        JSONObject data = json.optJSONObject("data");
+        boolean ok = json.optInt("code", 0) == 200
+                && (data == null || data.optString("code", "10000").equals("10000"));
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
     }
 
     /** dianwanshidai：user/login → ZfbSop/behavior。 */

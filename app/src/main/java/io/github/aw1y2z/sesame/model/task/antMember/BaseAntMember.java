@@ -45,6 +45,8 @@ public abstract class BaseAntMember extends ModelTask {
     private static final long WELFARE_COOLDOWN_SEC = 600L;
     /** 单任务失败或待确认后的冷却 */
     private static final long TASK_COOLDOWN_SEC = 1800L;
+    /** 游戏任务失败或待确认后的冷却（较短，便于服务端延迟记账后复验） */
+    private static final long GAME_TASK_COOLDOWN_SEC = 600L;
     private static final int MAX_TIMES_PER_TASK = 3;
     private static final int MAX_GAME_PASS_PER_TASK = 5;
     private static final int MAX_FETCH_FAILURES = 3;
@@ -77,6 +79,8 @@ public abstract class BaseAntMember extends ModelTask {
         String source = SOURCE_MAIN;
         boolean adTask;
         boolean gameTask;
+        String appId = "";
+        String channel = "";
         int currentCount;
         int targetCount;
         int browseSeconds = 15;
@@ -143,6 +147,9 @@ public abstract class BaseAntMember extends ModelTask {
             it.pageMark = ext == null ? "" : ext.optString("pageMark", "");
             String memberTaskType = ext == null ? "" : ext.optString("memberTaskType", "");
             it.gameTask = "游戏任务".equals(memberTaskType);
+            String actionUrl = cfg == null ? "" : cfg.optString("actionUrl", "");
+            it.appId = extractUrlParam(actionUrl, "appId");
+            it.channel = extractUrlParam(actionUrl, "channel");
             it.source = source == null ? SOURCE_MAIN : source;
             return it;
         }
@@ -336,16 +343,22 @@ public abstract class BaseAntMember extends ModelTask {
             if (Thread.currentThread().isInterrupted() || Status.hasFlagToday(FLAG_LIST_RISK)) {
                 return;
             }
-            GameTask game = GameTask.matchByTitle(it.name);
+            String channel = it.channel == null || it.channel.isEmpty() ? null : it.channel;
+            GameTask game = it.appId == null || it.appId.isEmpty() ? null : GameTask.matchAppId(it.appId);
+            if (game == null) {
+                game = GameTask.matchByTitle(it.name);
+            }
+            if (game == null && it.appId != null && !it.appId.isEmpty()) {
+                game = GameTask.resolveFromTitle(it.appId, channel, it.name);
+            }
             if (game == null) {
                 logSkipOnce("memberv2::gameUnknown::" + it.name, LABEL + "⏭️跳过[" + it.name + "]#未识别游戏");
-                setTaskCooldown(it.name, nowSec);
                 continue;
             }
             List<String> actions = GameTask.guessActions(game, it.name);
             String action = actions != null && !actions.isEmpty() ? actions.get(0) : game.getAction();
             if (action == null || action.isEmpty()) {
-                setTaskCooldown(it.name, nowSec);
+                setTaskCooldown(it.name, nowSec, GAME_TASK_COOLDOWN_SEC);
                 continue;
             }
             int need = parsePassCount(it.name);
@@ -354,12 +367,12 @@ public abstract class BaseAntMember extends ModelTask {
                 if (Thread.currentThread().isInterrupted() || Status.hasFlagToday(FLAG_LIST_RISK)) {
                     break;
                 }
-                boolean ok = GameTask.reportSingleAction(game, null, action);
+                boolean ok = GameTask.reportSingleAction(game, channel, action);
                 if (!ok) {
                     break;
                 }
                 done++;
-                Log.i(TAG, LABEL + "游戏上报已提交[" + it.name + "](" + (i + 1) + "/" + need + ")");
+                Log.i(TAG, LABEL + "游戏上报已提交[" + it.name + "]#" + action + "(" + (i + 1) + "/" + need + ")");
                 if (i + 1 < need) {
                     TimeUtil.sleep(1800L + (long) (Math.random() * 1200L));
                 }
@@ -367,7 +380,7 @@ public abstract class BaseAntMember extends ModelTask {
             if (done > 0) {
                 submitted.put(it, done);
             } else {
-                setTaskCooldown(it.name, nowSec);
+                setTaskCooldown(it.name, nowSec, GAME_TASK_COOLDOWN_SEC);
             }
         }
     }
@@ -535,7 +548,7 @@ public abstract class BaseAntMember extends ModelTask {
         if (Status.hasFlagToday(FLAG_LIST_RISK) || Status.hasFlagToday(FLAG_LIST_FAILED)) {
             Log.i(TAG, LABEL + "列表暂不可用，本轮上报结果留待下轮确认");
             for (TaskItem it : submitted.keySet()) {
-                setTaskCooldown(it.name, nowSec);
+                setTaskCooldown(it.name, nowSec, it.gameTask ? GAME_TASK_COOLDOWN_SEC : TASK_COOLDOWN_SEC);
             }
             return;
         }
@@ -543,34 +556,57 @@ public abstract class BaseAntMember extends ModelTask {
         if (!res.ok) {
             Log.i(TAG, LABEL + "回读列表失败，本轮上报结果留待下轮确认");
             for (TaskItem it : submitted.keySet()) {
-                setTaskCooldown(it.name, nowSec);
+                setTaskCooldown(it.name, nowSec, it.gameTask ? GAME_TASK_COOLDOWN_SEC : TASK_COOLDOWN_SEC);
             }
             return;
         }
+        Map<TaskItem, Integer> pendingGames = new LinkedHashMap<>();
         for (Map.Entry<TaskItem, Integer> e : submitted.entrySet()) {
             TaskItem it = e.getKey();
             int times = e.getValue();
-            boolean allTimes = it.gameTask || times >= it.remainingTimes();
-            TaskItem now = res.findTask(it.configId, it.name);
-            boolean confirmed;
-            if (now != null) {
-                confirmed = now.isCountReached() || isDoneStatus(now.status);
-            } else if (allTimes) {
-                confirmed = res.isHistoryDoneToday(it.configId, it.name) || !res.tasks.isEmpty();
-            } else {
-                confirmed = false;
-            }
-            if (confirmed) {
-                String reward = it.gameTask ? it.awardPoint
-                        : multiplyAward(it.awardPoint, times);
-                Log.other(LABEL + "🎖️完成[" + it.name + "]#获得[" + reward + "积分]");
+            if (isConfirmed(it, times, res)) {
+                logDone(it, times);
+            } else if (it.gameTask) {
+                pendingGames.put(it, times);
             } else {
                 Log.i(TAG, LABEL + "上报待服务端确认[" + it.name + "]");
-                if (now != null || allTimes) {
-                    setTaskCooldown(it.name, nowSec);
+                if (res.findTask(it.configId, it.name) != null || times >= it.remainingTimes()) {
+                    setTaskCooldown(it.name, nowSec, TASK_COOLDOWN_SEC);
                 }
             }
         }
+        if (!pendingGames.isEmpty()) {
+            TimeUtil.sleep(4000L);
+            ListResult late = fetchTaskList(true);
+            boolean lateOk = late != null && late.ok;
+            if (lateOk) {
+                res = late;
+            }
+            for (Map.Entry<TaskItem, Integer> e : pendingGames.entrySet()) {
+                TaskItem it = e.getKey();
+                int times = e.getValue();
+                if (lateOk && isConfirmed(it, times, res)) {
+                    logDone(it, times);
+                } else {
+                    Log.i(TAG, LABEL + "上报待服务端确认[" + it.name + "]");
+                    setTaskCooldown(it.name, nowSec, GAME_TASK_COOLDOWN_SEC);
+                }
+            }
+        }
+    }
+
+    private boolean isConfirmed(TaskItem it, int times, ListResult res) {
+        TaskItem now = res.findTask(it.configId, it.name);
+        if (now != null) {
+            return now.isCountReached() || isDoneStatus(now.status);
+        }
+        boolean allTimes = it.gameTask || times >= it.remainingTimes();
+        return allTimes && (res.isHistoryDoneToday(it.configId, it.name) || !res.tasks.isEmpty());
+    }
+
+    private void logDone(TaskItem it, int times) {
+        String reward = it.gameTask ? it.awardPoint : multiplyAward(it.awardPoint, times);
+        Log.other(LABEL + "🎖️完成[" + it.name + "]#获得[" + reward + "积分]");
     }
 
     private void doAdTask(TaskItem it, String label) {
@@ -885,6 +921,27 @@ public abstract class BaseAntMember extends ModelTask {
         return "";
     }
 
+    private static String extractUrlParam(String url, String name) {
+        if (url == null || url.isEmpty() || name == null || name.isEmpty()) {
+            return "";
+        }
+        try {
+            String decoded = java.net.URLDecoder.decode(url, "UTF-8");
+            Matcher m = Pattern.compile("[?&]" + Pattern.quote(name) + "=([^&#]+)").matcher(decoded);
+            if (m.find()) {
+                return m.group(1).trim();
+            }
+            if ("channel".equals(name)) {
+                m = Pattern.compile("[?&=]channel=([^&#]+)").matcher(decoded);
+                if (m.find()) {
+                    return m.group(1).trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
     private static String targetBusinessOf(JSONObject t, JSONObject cfg) {
         JSONArray arr = t.optJSONArray("targetBusiness");
         if (arr == null || arr.length() == 0) {
@@ -1107,7 +1164,11 @@ public abstract class BaseAntMember extends ModelTask {
     }
 
     private void setTaskCooldown(String name, long nowSec) {
-        Status.setIntFlagToday(KEY_TASK_COOLDOWN + name, (int) (nowSec + TASK_COOLDOWN_SEC));
+        setTaskCooldown(name, nowSec, TASK_COOLDOWN_SEC);
+    }
+
+    private void setTaskCooldown(String name, long nowSec, long cooldownSec) {
+        Status.setIntFlagToday(KEY_TASK_COOLDOWN + name, (int) (nowSec + cooldownSec));
     }
 
     private void logSkipOnce(String flag, String message) {
