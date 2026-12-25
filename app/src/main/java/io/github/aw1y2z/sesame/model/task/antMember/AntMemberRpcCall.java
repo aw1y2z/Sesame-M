@@ -53,6 +53,28 @@ public class AntMemberRpcCall {
         return ApplicationHook.requestString("alipay.antmember.biz.rpc.membertask.h5.queryAllStatusTaskList", args);
     }
 
+    /** 官方新版会员任务列表：响应数据在 resultData.taskProcessVOList / taskHistoryVOList。 */
+    public static String queryAllStatusTaskListV2() {
+        String args = "[{\"source\":\"signInAd\"}]";
+        return ApplicationHook.requestString("com.alipay.amic.memtask.h5.MemTaskListQueryFacade.queryAllStatusTaskList", args);
+    }
+
+    /** 官方新版批量申请任务：一次提交本轮多个任务 configId，减少请求频次。 */
+    public static String batchApplyTask(String pageMark, JSONArray taskConfigIdList) {
+        JSONObject body = new JSONObject();
+        try {
+            JSONObject sourcePassMap = new JSONObject();
+            sourcePassMap.put("innerSource", "");
+            sourcePassMap.put("source", "myTab");
+            sourcePassMap.put("unid", "");
+            body.put("pageMark", pageMark == null || pageMark.isEmpty() ? "adFeeds" : pageMark);
+            body.put("sourcePassMap", sourcePassMap);
+            body.put("taskConfigIdList", taskConfigIdList == null ? new JSONArray() : taskConfigIdList);
+        } catch (Throwable ignored) {
+        }
+        return ApplicationHook.requestString("com.alipay.amic.memtask.h5.MemTaskManagerFacade.batchApplyTask", "[" + body + "]");
+    }
+
     /* 广告任务(adTask=true): 申请, extMap 为任务自带的 lightsAdExtMap; scene/sourcePassMap/spaceCode 等字段抓包确认必传 */
     public static String applyAdTask(String adBizId, String adId, int awardNum, JSONObject extMap) {
         JSONObject body = new JSONObject();

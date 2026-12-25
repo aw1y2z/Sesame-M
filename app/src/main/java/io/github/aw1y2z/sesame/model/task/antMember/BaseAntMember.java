@@ -3,6 +3,11 @@ package io.github.aw1y2z.sesame.model.task.antMember;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -13,65 +18,184 @@ import io.github.aw1y2z.sesame.util.Log;
 import io.github.aw1y2z.sesame.util.MessageUtil;
 import io.github.aw1y2z.sesame.util.Status;
 import io.github.aw1y2z.sesame.util.StringUtil;
+import io.github.aw1y2z.sesame.util.TaskCancelledException;
 import io.github.aw1y2z.sesame.util.TimeUtil;
-import io.github.aw1y2z.sesame.util.idMap.AntMemberAdTaskListMap;
-import io.github.aw1y2z.sesame.util.idMap.AntMemberTaskListMap;
 import io.github.aw1y2z.sesame.util.idMap.UserIdMap;
 
 /**
- * 蚂蚁会员任务的公共基类。
- * <p>会员任务与会员广告任务共用同一套任务列表接口(signPageTaskList / queryAllStatusTaskList)与
- * 浏览任务处理(doBrowseTask)，区别仅在于「是否只处理广告任务(adTask=true 且无 targetBusiness)」
- * 以及「非 BROWSE 分类如何上报」。这些差异通过参数(adOnly / blacklist)在调用时传入，
- * 由同一个 AntMember.run() 先后跑两遍（会员 + 广告），从而成为两个互相隔离的执行路径，
- * 各自有独立的开关与黑名单配置，但配置页只出现一块「会员任务」。
- * <p><b>取数去重</b>：两类共用同一次 RPC 取数结果（静态缓存 + 每轮 TTL），避免同一账号同时开启两类时
- * 每轮重复请求 signPageTaskList / queryAllStatusTaskList 加重风控；列表连续多次取不到时写入
- * 共享的当日标记，两条路径一同跳过、当日不再重试。
+ * 蚂蚁会员的公共基类：会员任务与会员广告任务共用一次列表取数，但各自独立分流、黑名单与限流状态。
  */
 public abstract class BaseAntMember extends ModelTask {
 
     protected final String TAG = getClass().getSimpleName();
 
-    /** 两个类共享的当日失败标记：取数连续失败到上限才置位，之后两条路径一起跳过、不再发 RPC */
-    private static final String FLAG_SIGN_PAGE_TASK_FAILED = "MemberTask::signPageTaskListFailed";
+    private static final String AUX_TAG = "BaseAntMember";
 
-    /** 两个类共享的当日"任务已完成"标记：列表为空(当天无可做任务)即置位，后续轮次跳过，不再发 RPC */
-    private static final String FLAG_SIGN_PAGE_TASK_DONE = "MemberTask::signPageTaskListDone";
-    private static final String FLAG_QUERY_ALL_TASK_DONE = "MemberTask::queryAllStatusTaskListDone";
-    /** 可领任务列表独自的限流标记：与 signPageTaskList 分开，避免一个接口被限流连累另一个 */
-    private static final String FLAG_QUERY_ALL_TASK_FAILED = "MemberTask::queryAllStatusTaskListFailed";
-
-    /** 当日取数失败计数：连续失败到上限才落上面的标记，一次抖动不再废掉整天 */
-    private static final String INT_FLAG_SIGN_PAGE_FETCH_FAIL = "MemberTask::signPageTaskListFetchFail";
+    /** 列表结果进程内缓存：两类任务共享同一次取数，不重复请求 */
+    private static final long CACHE_TTL_MS = 60_000L;
+    /** 空列表后的短冷却：避免每轮空刷，但不整天锁死 */
+    private static final long EMPTY_COOLDOWN_SEC = 600L;
+    /** 单任务失败或待确认后的冷却 */
+    private static final long TASK_COOLDOWN_SEC = 1800L;
+    private static final int MAX_TASKS_PER_ROUND = 4;
+    private static final int MAX_AD_TASKS_PER_ROUND = 3;
+    private static final int MAX_TIMES_PER_TASK = 3;
     private static final int MAX_FETCH_FAILURES = 3;
+    private static final int FETCH_COOLDOWN_SEC = 600;
 
-    /** 取数失败后的冷却：1009 属限流，失败后立刻重试只会把风控窗口拉长 */
-    private static final String INT_FLAG_FETCH_COOLDOWN = "MemberTask::fetchCooldownUntilSec";
-    private static final int FETCH_FAIL_COOLDOWN_SEC = 600;
+    private static final String FLAG_LIST_RISK = "MemberTaskV2::listRiskBlocked";
+    private static final String FLAG_LIST_FAILED = "MemberTaskV2::listFetchFailed";
+    private static final String INT_FETCH_FAIL = "MemberTaskV2::listFetchFailCount";
+    private static final String INT_FETCH_COOLDOWN = "MemberTaskV2::listCooldownUntilSec";
+    private static final String INT_EMPTY_COOLDOWN = "MemberTaskV2::emptyCooldownUntilSec";
+    private static final String KEY_TASK_COOLDOWN = "MemberTaskV2::taskCd::";
+    private static final String KEY_AD_DONE = "MemberTaskV2::adDone::";
 
-    /** 共享取数缓存：两个接口各自记时间，避免一个接口刷新把另一个的过期缓存变成"新鲜" */
-    private static final long CACHE_TTL = 60_000L;
-    private static JSONObject cachedSignPage;
-    private static JSONObject cachedQueryAll;
-    private static long cacheTime = 0;
-    private static long queryAllCacheTime = 0;
     private static String cacheUid = "";
+    private static long cacheAtMs = 0L;
+    private static ListResult cachedResult;
 
-    /** 日志标签：adOnly=true 用「会员广告任务」，false 用「会员任务」 */
+    /** 解析后的任务条目（兼容 taskConfigInfo 与 simpleTaskConfig 两套结构） */
+    static final class TaskItem {
+        String name = "";
+        String configId = "";
+        String awardPoint = "";
+        String targetBusiness = "";
+        String status = "";
+        String pageMark = "";
+        boolean adTask;
+        int currentCount;
+        int targetCount;
+        int browseSeconds = 15;
+        JSONObject lightsAdExtMap;
+
+        int remainingTimes() {
+            if (targetCount > 0) {
+                return Math.max(0, targetCount - currentCount);
+            }
+            return 1;
+        }
+
+        boolean isCountReached() {
+            return targetCount > 0 && currentCount >= targetCount;
+        }
+
+        static TaskItem from(JSONObject t, boolean forceAd) {
+            TaskItem it = new TaskItem();
+            JSONObject cfg = taskConfig(t);
+            String n = cfg == null ? "" : cfg.optString("name", "");
+            if (n.isEmpty() && cfg != null) {
+                n = cfg.optString("title", "");
+            }
+            if (n.isEmpty()) {
+                n = t.optString("name", "");
+            }
+            if (n.isEmpty()) {
+                n = t.optString("title", "");
+            }
+            it.name = n == null ? "" : n.trim();
+            String cid = cfg == null ? "" : cfg.optString("id", "");
+            if (cid.isEmpty() && cfg != null) {
+                cid = cfg.optString("configId", "");
+            }
+            if (cid.isEmpty()) {
+                cid = t.optString("configId", "");
+            }
+            it.configId = cid == null ? "" : cid.trim();
+            it.awardPoint = awardPointOf(cfg);
+            it.adTask = forceAd || isAdTask(t);
+            it.currentCount = parseIntValue(t.opt("currentCount"));
+            it.targetCount = parseIntValue(t.opt("targetCount"));
+            if (it.targetCount <= 0 && cfg != null) {
+                it.targetCount = parseIntValue(cfg.opt("targetCount"));
+                if (it.targetCount <= 0) {
+                    JSONArray stages = cfg.optJSONArray("stageVOList");
+                    if (stages != null && stages.length() > 0) {
+                        JSONObject s0 = stages.optJSONObject(0);
+                        if (s0 != null) {
+                            it.targetCount = parseIntValue(s0.opt("stageTargetCount"));
+                        }
+                    }
+                }
+            }
+            it.browseSeconds = cfg == null ? 15 : cfg.optInt("browseSeconds", 15);
+            it.targetBusiness = targetBusinessOf(t, cfg);
+            String st = t.optString("status", "");
+            if (st.isEmpty()) {
+                st = t.optString("taskStatus", "");
+            }
+            it.status = st == null ? "" : st.trim().toUpperCase();
+            it.lightsAdExtMap = t.optJSONObject("lightsAdExtMap");
+            JSONObject ext = t.optJSONObject("extInfo");
+            it.pageMark = ext == null ? "" : ext.optString("pageMark", "");
+            return it;
+        }
+    }
+
+    static final class ListResult {
+        boolean ok;
+        boolean risk;
+        boolean failedAllDay;
+        final List<TaskItem> tasks = new ArrayList<>();
+        final Set<String> seenKeys = new LinkedHashSet<>();
+        final List<JSONObject> nonBrowseCategories = new ArrayList<>();
+        final Set<String> historyDoneIds = new LinkedHashSet<>();
+        final Set<String> historyDoneNames = new LinkedHashSet<>();
+
+        void addTask(TaskItem item) {
+            if (item == null || (item.name.isEmpty() && item.configId.isEmpty())) {
+                return;
+            }
+            String key = (item.adTask ? "ad|" : "n|") + (item.configId.isEmpty() ? item.name : item.configId);
+            if (!seenKeys.add(key)) {
+                return;
+            }
+            tasks.add(item);
+        }
+
+        TaskItem findTask(String configId, String name) {
+            for (TaskItem t : tasks) {
+                if (!configId.isEmpty() && configId.equals(t.configId)) {
+                    return t;
+                }
+            }
+            if (!name.isEmpty()) {
+                for (TaskItem t : tasks) {
+                    if (name.equals(t.name)) {
+                        return t;
+                    }
+                }
+            }
+            return null;
+        }
+
+        boolean isHistoryDoneToday(String configId, String name) {
+            return (!configId.isEmpty() && historyDoneIds.contains(configId))
+                    || (!name.isEmpty() && historyDoneNames.contains(name));
+        }
+    }
+
     private static String labelFor(boolean adOnly) {
         return adOnly ? "会员广告任务" : "会员任务";
     }
 
-    /** 广告任务判定：adTask=true 且无 targetBusiness。运行期过滤与候选项登记共用，避免两处判据漂移。 */
-    static boolean isAdTask(JSONObject task) {
-        if (task == null || !task.optBoolean("adTask")) {
-            return false;
+    static JSONObject taskConfig(JSONObject task) {
+        if (task == null) {
+            return null;
         }
         JSONObject cfg = task.optJSONObject("taskConfigInfo");
         if (cfg == null) {
             cfg = task.optJSONObject("simpleTaskConfig");
         }
+        return cfg;
+    }
+
+    /** 广告任务判定：adTask=true 且无 targetBusiness。 */
+    static boolean isAdTask(JSONObject task) {
+        if (task == null || !task.optBoolean("adTask")) {
+            return false;
+        }
+        JSONObject cfg = taskConfig(task);
         JSONArray tb = cfg == null ? null : cfg.optJSONArray("targetBusiness");
         if (tb == null || tb.length() == 0) {
             tb = task.optJSONArray("targetBusiness");
@@ -91,149 +215,777 @@ public abstract class BaseAntMember extends ModelTask {
         return true;
     }
 
-    /**
-     * 跑 signPageTaskList：取数（两类共用）、解析、按职责处理。
-     *
-     * @param adOnly    true=只处理广告任务，false=处理除广告任务外的其它会员任务
-     * @param blacklist 本路径生效的黑名单任务名集合
-     * @return 是否成功取到任务列表；取不到(风控/无列表)返回 false，调用方不应再发起其它任务 RPC
-     */
-    protected boolean runSignPageTaskList(boolean adOnly, Set<String> blacklist) {
-        if (Status.hasFlagToday(FLAG_SIGN_PAGE_TASK_FAILED)) {
-            Log.i(TAG, "今日会员任务列表获取失败(风控)，跳过");
+    /** 会员任务/会员广告任务统一入口：两类共用列表取数，只处理各自类型的任务。 */
+    protected void runMemberTaskList(boolean adOnly, Set<String> blacklist) {
+        String label = labelFor(adOnly);
+        ListResult res = fetchTaskList(false);
+        if (res.risk) {
+            logOnceResult("memberv2::risk::" + label, label + "⏭️任务列表被平台限流，今日暂停");
+            return;
+        }
+        if (res.failedAllDay) {
+            logOnceResult("memberv2::failall::" + label, label + "⏭️任务列表连续获取失败，今日暂停");
+            return;
+        }
+        if (!res.ok) {
+            return;
+        }
+        try {
+            processTasks(res, adOnly, blacklist, label);
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (Throwable t) {
+            Log.err(TAG, "runMemberTaskList err:", t);
+        }
+    }
+
+    private void processTasks(ListResult res, boolean adOnly, Set<String> blacklist, String label) {
+        if (!adOnly) {
+            for (JSONObject category : res.nonBrowseCategories) {
+                try {
+                    ExtensionsHandle.handleAlphaRequest("antMember", "doMoreTask", category);
+                } catch (TaskCancelledException e) {
+                    throw e;
+                } catch (Throwable t) {
+                    Log.err(TAG, "member doMoreTask err:", t);
+                }
+            }
+        }
+        long nowSec = System.currentTimeMillis() / 1000L;
+        List<TaskItem> todo = new ArrayList<>();
+        for (TaskItem it : res.tasks) {
+            if (it.adTask != adOnly || it.name.isEmpty()) {
+                continue;
+            }
+            if (blacklist != null && blacklist.contains(it.name)) {
+                logSkipOnce("memberv2::black::" + it.name, label + "⏭️跳过[" + it.name + "]#在黑名单");
+                continue;
+            }
+            if (isDoneStatus(it.status) || it.isCountReached()) {
+                continue;
+            }
+            if (adOnly && Status.hasFlagToday(KEY_AD_DONE + it.name)) {
+                continue;
+            }
+            if (!adOnly && !isBrowseBusiness(it.targetBusiness)) {
+                logSkipOnce("memberv2::biz::" + it.name, label + "⏭️跳过[" + it.name + "]#非浏览类任务");
+                continue;
+            }
+            if (Status.getIntFlagToday(KEY_TASK_COOLDOWN + it.name) > nowSec) {
+                continue;
+            }
+            todo.add(it);
+        }
+        int limit = adOnly ? MAX_AD_TASKS_PER_ROUND : MAX_TASKS_PER_ROUND;
+        if (todo.size() > limit) {
+            todo = new ArrayList<>(todo.subList(0, limit));
+        }
+        if (adOnly) {
+            for (TaskItem it : todo) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                doAdTask(it, label);
+            }
+            return;
+        }
+        if (todo.isEmpty()) {
+            return;
+        }
+        if (!batchApply(todo, label)) {
+            return;
+        }
+        Map<TaskItem, Integer> submitted = new LinkedHashMap<>();
+        for (TaskItem it : todo) {
+            if (Status.hasFlagToday(FLAG_LIST_RISK)) {
+                break;
+            }
+            int remaining = it.remainingTimes();
+            if (remaining <= 0) {
+                continue;
+            }
+            int times = Math.min(remaining, MAX_TIMES_PER_TASK);
+            int done = 0;
+            boolean aborted = false;
+            for (int i = 0; i < times; i++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    aborted = true;
+                    break;
+                }
+                String[] spec = splitBrowseBusiness(it.targetBusiness);
+                if (spec == null) {
+                    Log.i(TAG, label + "⏭️跳过[" + it.name + "]#浏览参数无效");
+                    break;
+                }
+                JSONObject jo;
+                try {
+                    jo = new JSONObject(AntMemberRpcCall.executeTask(spec[0], spec[1]));
+                } catch (Throwable t) {
+                    Log.err(TAG, "executeTask err:", t);
+                    break;
+                }
+                if (isSuccess(jo)) {
+                    done++;
+                    Log.i(TAG, label + "浏览上报已提交[" + it.name + "](" + (i + 1) + "/" + times + ")");
+                    TimeUtil.sleep(500L);
+                    continue;
+                }
+                if (isRiskControl(jo)) {
+                    markRisk();
+                    logOnceResult("memberv2::risk::" + label, label + "⏭️任务上报被平台限流，今日暂停");
+                    aborted = true;
+                    break;
+                }
+                if (MessageUtil.isRetryable(jo) || MessageUtil.isServerBusy(jo)) {
+                    Log.i(TAG, label + "⏭️上报暂不可用[" + it.name + "]");
+                    setTaskCooldown(it.name, nowSec);
+                    break;
+                }
+                Log.i(TAG, label + "⏭️上报未成功[" + it.name + "]#" + StringUtil.truncate(jo.toString(), 160));
+                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", it.name, jo);
+                setTaskCooldown(it.name, nowSec);
+                break;
+            }
+            if (done > 0) {
+                submitted.put(it, done);
+            }
+            if (aborted) {
+                break;
+            }
+        }
+        if (!submitted.isEmpty()) {
+            verifySubmitted(submitted, label);
+        }
+    }
+
+    private boolean batchApply(List<TaskItem> todo, String label) {
+        JSONArray ids = new JSONArray();
+        String pageMark = "";
+        for (TaskItem it : todo) {
+            if (it.configId.isEmpty()) {
+                continue;
+            }
+            ids.put(it.configId);
+            if (pageMark.isEmpty() && !it.pageMark.isEmpty()) {
+                pageMark = it.pageMark;
+            }
+        }
+        if (ids.length() == 0) {
+            todo.clear();
             return false;
         }
-        JSONObject jo = fetchSignPageTaskList(false);
-        if (jo == null) {
-            return false;
+        try {
+            JSONObject jo = new JSONObject(AntMemberRpcCall.batchApplyTask(pageMark, ids));
+            if (isSuccess(jo)) {
+                JSONObject resultMap = resultMapOf(jo);
+                List<TaskItem> kept = new ArrayList<>();
+                long nowSec = System.currentTimeMillis() / 1000L;
+                for (TaskItem it : todo) {
+                    if (it.configId.isEmpty()) {
+                        continue;
+                    }
+                    String r = resultMap == null ? "SUCCESS" : resultMap.optString(it.configId, "");
+                    if (resultMap == null || "SUCCESS".equalsIgnoreCase(r)) {
+                        kept.add(it);
+                    } else {
+                        Log.i(TAG, label + "⏭️申请未成功[" + it.name + "]");
+                        setTaskCooldown(it.name, nowSec);
+                    }
+                }
+                todo.clear();
+                todo.addAll(kept);
+                if (!todo.isEmpty()) {
+                    TimeUtil.sleep(300L);
+                }
+                return true;
+            }
+            if (isRiskControl(jo)) {
+                markRisk();
+                logOnceResult("memberv2::risk::" + label, label + "⏭️申请任务被平台限流，今日暂停");
+                todo.clear();
+                return false;
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "batchApplyTask err:", t);
         }
-        // 一轮只取一次列表：同一轮内第二次请求必被服务端限流(1009)，复查刷新留给下一轮
-        processSignPageTaskList(jo, adOnly, blacklist);
+        return applyOneByOne(todo, label);
+    }
+
+    private boolean applyOneByOne(List<TaskItem> todo, String label) {
+        List<TaskItem> kept = new ArrayList<>();
+        long nowSec = System.currentTimeMillis() / 1000L;
+        for (TaskItem it : todo) {
+            if (Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            long cfgId;
+            try {
+                cfgId = Long.parseLong(it.configId);
+            } catch (Throwable ignored) {
+                Log.i(TAG, label + "⏭️跳过[" + it.name + "]#缺少任务编号");
+                continue;
+            }
+            try {
+                JSONObject jo = new JSONObject(AntMemberRpcCall.applyTask(it.name, cfgId));
+                if (isSuccess(jo)) {
+                    kept.add(it);
+                    TimeUtil.sleep(300L);
+                    continue;
+                }
+                if (isRiskControl(jo)) {
+                    markRisk();
+                    logOnceResult("memberv2::risk::" + label, label + "⏭️申请任务被平台限流，今日暂停");
+                    todo.clear();
+                    return false;
+                }
+                if (MessageUtil.isRetryable(jo) || MessageUtil.isServerBusy(jo)) {
+                    Log.i(TAG, label + "⏭️申请暂不可用[" + it.name + "]");
+                    setTaskCooldown(it.name, nowSec);
+                } else {
+                    Log.i(TAG, label + "⏭️申请失败[" + it.name + "]#" + StringUtil.truncate(jo.toString(), 160));
+                    MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", it.name, jo);
+                    setTaskCooldown(it.name, nowSec);
+                }
+            } catch (Throwable t) {
+                Log.err(TAG, "applyTask err:", t);
+                setTaskCooldown(it.name, nowSec);
+            }
+        }
+        todo.clear();
+        todo.addAll(kept);
         return true;
     }
 
-    /**
-     * 跑 queryAllStatusTaskList：取数（共用）、解析、按职责处理。
-     * <p>与 signPageTaskList 完全解耦：两个接口各自限流，「可领任务」列表是浏览任务的主要来源，
-     * 不能因为另一个接口取数失败就整体跳过。
-     */
-    protected void runQueryAllStatusTaskList(boolean adOnly, Set<String> blacklist) {
-        JSONObject jo = fetchQueryAllStatusTaskList(false);
-        if (jo == null) {
+    private void verifySubmitted(Map<TaskItem, Integer> submitted, String label) {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        if (Status.hasFlagToday(FLAG_LIST_RISK) || Status.hasFlagToday(FLAG_LIST_FAILED)) {
+            Log.i(TAG, label + "列表暂不可用，本轮上报结果留待下轮确认");
+            for (TaskItem it : submitted.keySet()) {
+                setTaskCooldown(it.name, nowSec);
+            }
             return;
         }
-        // 与 signPageTaskList 同理：一轮只取一次，复查刷新留到下一轮
-        processQueryAllStatusTaskList(jo, adOnly, blacklist);
+        ListResult res = fetchTaskList(true);
+        if (!res.ok) {
+            Log.i(TAG, label + "回读列表失败，本轮上报结果留待下轮确认");
+            for (TaskItem it : submitted.keySet()) {
+                setTaskCooldown(it.name, nowSec);
+            }
+            return;
+        }
+        for (Map.Entry<TaskItem, Integer> e : submitted.entrySet()) {
+            TaskItem it = e.getKey();
+            int times = e.getValue();
+            boolean allTimes = times >= it.remainingTimes();
+            TaskItem now = res.findTask(it.configId, it.name);
+            boolean confirmed;
+            if (now != null) {
+                confirmed = now.isCountReached() || isDoneStatus(now.status);
+            } else if (allTimes) {
+                // 任务消失：需有今日已完成历史，或回读列表非空（排除接口空结果误判完成）
+                confirmed = res.isHistoryDoneToday(it.configId, it.name) || !res.tasks.isEmpty();
+            } else {
+                confirmed = false;
+            }
+            if (confirmed) {
+                Log.other(label + "🎖️完成[" + it.name + "]#获得[" + multiplyAward(it.awardPoint, times) + "积分]");
+            } else {
+                Log.i(TAG, label + "上报待服务端确认[" + it.name + "]");
+                if (now != null || allTimes) {
+                    setTaskCooldown(it.name, nowSec);
+                }
+            }
+        }
     }
 
-    /**
-     * 取 signPageTaskList（两类共用一次）。
-     *
-     * @param force true=忽略缓存强制重新请求（用于 doubleCheck 后再查一遍）
-     */
-    private JSONObject fetchSignPageTaskList(boolean force) {
+    private void doAdTask(TaskItem it, String label) {
+        try {
+            JSONObject extMap = it.lightsAdExtMap;
+            if (extMap == null) {
+                Log.i(TAG, label + "⏭️跳过[" + it.name + "]#广告任务缺少扩展参数");
+                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberAdTaskList", "会员广告任务", it.name);
+                return;
+            }
+            String bizId = extMap.optString("bizId", "");
+            String adId = extMap.optString("adId", "");
+            if (bizId.isEmpty() || adId.isEmpty()) {
+                Log.i(TAG, label + "⏭️跳过[" + it.name + "]#广告任务缺少必要参数");
+                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberAdTaskList", "会员广告任务", it.name);
+                return;
+            }
+            int awardNum = parseIntSafe(it.awardPoint);
+            JSONObject applyJo = new JSONObject(AntMemberRpcCall.applyAdTask(bizId, adId, awardNum, extMap));
+            if (!isSuccess(applyJo)) {
+                if (isRiskControl(applyJo)) {
+                    markRisk();
+                    logOnceResult("memberv2::risk::" + label, label + "⏭️广告任务被平台限流，今日暂停");
+                    return;
+                }
+                if (MessageUtil.isRetryable(applyJo) || MessageUtil.isServerBusy(applyJo)) {
+                    Log.i(TAG, label + "⏭️广告任务申请暂不可用[" + it.name + "]");
+                    setTaskCooldown(it.name, System.currentTimeMillis() / 1000L);
+                    return;
+                }
+                Log.i(TAG, label + "⏭️广告任务申请失败[" + it.name + "]#" + StringUtil.truncate(applyJo.toString(), 160));
+                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", it.name, applyJo);
+                setTaskCooldown(it.name, System.currentTimeMillis() / 1000L);
+                return;
+            }
+            int waitSec = Math.max(it.browseSeconds > 0 ? it.browseSeconds : 15, 15);
+            Log.i(TAG, label + "广告任务等待浏览[" + it.name + "]时长" + waitSec + "秒");
+            for (int s = 0; s < waitSec; s++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    Log.i(TAG, label + "广告任务等待已中断[" + it.name + "]");
+                    return;
+                }
+                TimeUtil.sleep(1000L);
+            }
+            JSONObject finishJo = new JSONObject(AntMemberRpcCall.finishAdTask(bizId));
+            if (!isSuccess(finishJo)) {
+                if (isRiskControl(finishJo)) {
+                    markRisk();
+                    logOnceResult("memberv2::risk::" + label, label + "⏭️广告任务被平台限流，今日暂停");
+                    return;
+                }
+                Log.i(TAG, label + "⏭️广告任务完成失败[" + it.name + "]#" + StringUtil.truncate(finishJo.toString(), 160));
+                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", it.name, finishJo);
+                setTaskCooldown(it.name, System.currentTimeMillis() / 1000L);
+                return;
+            }
+            Status.flagToday(KEY_AD_DONE + it.name);
+            Log.other(label + "🎖️完成[" + it.name + "]#获得[" + awardNum + "积分]");
+        } catch (TaskCancelledException e) {
+            throw e;
+        } catch (Throwable t) {
+            Log.err(TAG, "doAdTask err:", t);
+        }
+    }
+
+    private ListResult fetchTaskList(boolean force) {
         String uid = UserIdMap.getCurrentUid();
         long now = System.currentTimeMillis();
-        if (!force && isFetchCoolingDown()) {
-            return null;
+        synchronized (BaseAntMember.class) {
+            if (!force && cachedResult != null && Objects.equals(cacheUid, uid)
+                    && now - cacheAtMs < CACHE_TTL_MS) {
+                return cachedResult;
+            }
+            if (Status.hasFlagToday(FLAG_LIST_RISK)) {
+                ListResult r = new ListResult();
+                r.risk = true;
+                return r;
+            }
+            if (Status.hasFlagToday(FLAG_LIST_FAILED)) {
+                ListResult r = new ListResult();
+                r.failedAllDay = true;
+                return r;
+            }
+            if (!force) {
+                long cdUntil = Status.getIntFlagToday(INT_FETCH_COOLDOWN);
+                if (cdUntil > 0 && now / 1000L < cdUntil) {
+                    Log.i(TAG, "任务列表冷却中，本轮跳过");
+                    return new ListResult();
+                }
+                long emptyUntil = Status.getIntFlagToday(INT_EMPTY_COOLDOWN);
+                if (cachedResult != null && Objects.equals(cacheUid, uid) && cachedResult.ok
+                        && cachedResult.tasks.isEmpty() && now / 1000L < emptyUntil) {
+                    return cachedResult;
+                }
+            }
+            JSONObject jo;
+            try {
+                jo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
+            } catch (Throwable t) {
+                Log.err(TAG, "queryAllStatusTaskListV2 err:", t);
+                return force ? new ListResult() : handleFetchFailure("请求异常");
+            }
+            TimeUtil.sleep(500L);
+            if (isRiskControl(jo)) {
+                markRisk();
+                ListResult r = new ListResult();
+                r.risk = true;
+                return r;
+            }
+            if (!isSuccess(jo)) {
+                return force ? new ListResult() : handleFetchFailure("接口返回失败");
+            }
+            if (Status.getIntFlagToday(INT_FETCH_FAIL) > 0) {
+                Status.setIntFlagToday(INT_FETCH_FAIL, 0);
+            }
+            ListResult res = parseResult(jo);
+            cacheUid = uid;
+            cacheAtMs = now;
+            cachedResult = res;
+            if (res.ok && res.tasks.isEmpty()) {
+                Status.setIntFlagToday(INT_EMPTY_COOLDOWN, (int) (now / 1000L + EMPTY_COOLDOWN_SEC));
+            }
+            return res;
         }
-        if (!force && cachedSignPage != null && Objects.equals(cacheUid, uid) && (now - cacheTime) < CACHE_TTL) {
-            return cachedSignPage;
+    }
+
+    private ListResult handleFetchFailure(String reason) {
+        int failures = Status.getIntFlagToday(INT_FETCH_FAIL) + 1;
+        Status.setIntFlagToday(INT_FETCH_FAIL, failures);
+        Status.setIntFlagToday(INT_FETCH_COOLDOWN,
+                (int) (System.currentTimeMillis() / 1000L + FETCH_COOLDOWN_SEC));
+        ListResult r = new ListResult();
+        if (failures >= MAX_FETCH_FAILURES) {
+            Status.flagToday(FLAG_LIST_FAILED);
+            r.failedAllDay = true;
+        } else {
+            Log.i(TAG, "任务列表获取失败(" + reason + ")，第" + failures + "/" + MAX_FETCH_FAILURES + "次，稍后重试");
         }
-        // 当日已确认取不到列表(风控/1009)：两条路径一起跳过，不再请求
-        if (Status.hasFlagToday(FLAG_SIGN_PAGE_TASK_FAILED)) {
-            Log.i(TAG, "今日任务列表获取失败(风控)，跳过");
-            return null;
+        return r;
+    }
+
+    private ListResult parseResult(JSONObject jo) {
+        ListResult res = new ListResult();
+        res.ok = true;
+        try {
+            JSONObject data = jo.optJSONObject("resultData");
+            JSONObject root = data == null ? jo : data;
+            for (JSONArray cats : new JSONArray[]{
+                    root.optJSONArray("categoryTaskVOList"), root.optJSONArray("categoryTaskList"),
+                    jo.optJSONArray("categoryTaskVOList"), jo.optJSONArray("categoryTaskList")}) {
+                collectCategories(cats, res);
+            }
+            collectTaskArray(root.optJSONArray("taskProcessVOList"), res, false);
+            collectTaskArray(root.optJSONArray("availableTaskList"), res, false);
+            collectTaskArray(jo.optJSONArray("availableTaskList"), res, false);
+            collectTaskArray(root.optJSONArray("adTaskList"), res, true);
+            collectTaskArray(jo.optJSONArray("adTaskList"), res, true);
+            String today = todayPrefix();
+            long dayStart = todayStartMillis(today);
+            collectHistoryDone(root.optJSONArray("taskHistoryVOList"), res, today, dayStart);
+            collectHistoryDone(jo.optJSONArray("taskHistoryList"), res, today, dayStart);
+        } catch (Throwable t) {
+            Log.err(TAG, "parseResult err:", t);
+            res.ok = false;
         }
-        // 当日任务已完成(列表为空)：后续轮次跳过，不再请求
-        if (Status.hasFlagToday(FLAG_SIGN_PAGE_TASK_DONE)) {
-            Log.i(TAG, "今日无可做任务列表，跳过");
-            return null;
+        return res;
+    }
+
+    private static String todayPrefix() {
+        return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
+                .format(new java.util.Date());
+    }
+
+    private static long todayStartMillis(String today) {
+        try {
+            return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
+                    .parse(today).getTime();
+        } catch (Throwable ignored) {
+            return System.currentTimeMillis() - 86_400_000L;
+        }
+    }
+
+    private static void collectHistoryDone(JSONArray arr, ListResult res, String today, long dayStart) {
+        if (arr == null) {
+            return;
+        }
+        long dayEnd = dayStart + 86_400_000L;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject t = arr.optJSONObject(i);
+            if (t == null) {
+                continue;
+            }
+            String st = t.optString("status", "");
+            if (st.isEmpty()) {
+                st = t.optString("taskStatus", "");
+            }
+            if ("EXPIRED".equalsIgnoreCase(st == null ? "" : st.trim())) {
+                continue;
+            }
+            boolean todayDone = false;
+            JSONObject ext = t.optJSONObject("extInfo");
+            String awardTime = ext == null ? "" : ext.optString("awardSuccessTime", "");
+            if (!awardTime.isEmpty() && awardTime.startsWith(today)) {
+                todayDone = true;
+            } else if (isMillisInRange(t.opt("awardSuccessTime"), dayStart, dayEnd)
+                    || isMillisInRange(t.opt("gmtFinish"), dayStart, dayEnd)) {
+                todayDone = true;
+            }
+            if (!todayDone) {
+                continue;
+            }
+            JSONObject cfg = taskConfig(t);
+            String cid = cfg == null ? "" : cfg.optString("id", "");
+            if (cid.isEmpty() && cfg != null) {
+                cid = cfg.optString("configId", "");
+            }
+            if (cid.isEmpty()) {
+                cid = t.optString("configId", "");
+            }
+            cid = cid == null ? "" : cid.trim();
+            if (!cid.isEmpty()) {
+                res.historyDoneIds.add(cid);
+            }
+            String n = cfg == null ? "" : cfg.optString("name", "");
+            if (n.isEmpty() && cfg != null) {
+                n = cfg.optString("title", "");
+            }
+            n = n == null ? "" : n.trim();
+            if (!n.isEmpty()) {
+                res.historyDoneNames.add(n);
+            }
+        }
+    }
+
+    private static boolean isMillisInRange(Object v, long start, long end) {
+        if (v == null) {
+            return false;
+        }
+        long ms;
+        if (v instanceof Number) {
+            ms = ((Number) v).longValue();
+        } else {
+            try {
+                ms = Long.parseLong(String.valueOf(v).trim());
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        if (ms > 0 && ms < 10_000_000_000L) {
+            ms *= 1000L;
+        }
+        return ms >= start && ms < end;
+    }
+
+    private static void collectCategories(JSONArray cats, ListResult res) {
+        if (cats == null) {
+            return;
+        }
+        for (int i = 0; i < cats.length(); i++) {
+            JSONObject cat = cats.optJSONObject(i);
+            if (cat == null) {
+                continue;
+            }
+            String type = cat.optString("type", "");
+            if (!"BROWSE".equals(type)) {
+                res.nonBrowseCategories.add(cat);
+            }
+            collectTaskArray(cat.optJSONArray("taskList"), res, false);
+            collectTaskArray(cat.optJSONArray("taskVOList"), res, false);
+        }
+    }
+
+    private static void collectTaskArray(JSONArray arr, ListResult res, boolean forceAd) {
+        if (arr == null) {
+            return;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject t = arr.optJSONObject(i);
+            if (t == null) {
+                continue;
+            }
+            res.addTask(TaskItem.from(t, forceAd));
+        }
+    }
+
+    /** 从响应里收集任务名称候选：广告任务归广告候选，其余归普通候选；只提供候选项，不改黑名单。 */
+    static void collectCandidateNames(JSONObject jo, Set<String> normalNames, Set<String> adNames) {
+        if (jo == null || normalNames == null || adNames == null) {
+            return;
         }
         try {
-            String rawJson = AntMemberRpcCall.signPageTaskList();
-            JSONObject jo = new JSONObject(rawJson);
-            TimeUtil.sleep(500);
-            if (!MessageUtil.checkResultCode(TAG + " signPageTaskList", jo)) {
-                // 复查刷新(force)失败通常是限流 1009：本轮任务已处理过，不该因此累计失败、更不该锁掉当天
-                if (force) {
-                    Log.i(TAG, "会员任务列表复查刷新失败，沿用本轮结果");
-                } else if (isRiskControl(jo)) {
-                    // 1009 是服务端限流：命中后通常持续数小时，重试只会延长风控窗口，当日直接停手
-                    Status.flagToday(FLAG_SIGN_PAGE_TASK_FAILED);
-                    Log.record("会员任务⏭️任务列表被限流(1009)，今日不再重试");
-                } else {
-                    handleFetchFailure("接口返回失败");
-                }
-                return null;
+            JSONObject data = jo.optJSONObject("resultData");
+            JSONObject root = data == null ? jo : data;
+            List<JSONArray> arrays = new ArrayList<>();
+            arrays.add(root.optJSONArray("taskProcessVOList"));
+            arrays.add(root.optJSONArray("availableTaskList"));
+            arrays.add(jo.optJSONArray("availableTaskList"));
+            arrays.add(root.optJSONArray("adTaskList"));
+            arrays.add(jo.optJSONArray("adTaskList"));
+            arrays.add(root.optJSONArray("taskHistoryVOList"));
+            arrays.add(jo.optJSONArray("taskHistoryList"));
+            arrays.add(root.optJSONArray("categoryTaskVOList"));
+            arrays.add(root.optJSONArray("categoryTaskList"));
+            arrays.add(jo.optJSONArray("categoryTaskVOList"));
+            arrays.add(jo.optJSONArray("categoryTaskList"));
+            for (JSONArray arr : arrays) {
+                collectCandidateFromArray(arr, normalNames, adNames);
             }
-            // 成功后清掉计数：只有「连续」失败才按风控处理，零星失败不该累积
-            if (Status.getIntFlagToday(INT_FLAG_SIGN_PAGE_FETCH_FAIL) > 0) {
-                Status.setIntFlagToday(INT_FLAG_SIGN_PAGE_FETCH_FAIL, 0);
-            }
-            // 成功响应即缓存(即使任务列表为空)，确保广告路径复用、不再重复请求；空列表由 process 处理
-            cacheUid = uid;
-            cachedSignPage = jo;
-            cacheTime = now;
-            return jo;
         } catch (Throwable t) {
-            Log.err(TAG, "signPageTaskList err:", t);
-            if (!force) {
-                handleFetchFailure("请求异常");
+            Log.err(AUX_TAG, "collectCandidateNames err:", t);
+        }
+    }
+
+    private static void collectCandidateFromArray(JSONArray arr, Set<String> normalNames, Set<String> adNames) {
+        if (arr == null) {
+            return;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) {
+                continue;
             }
+            if (o.has("taskList") || o.has("taskVOList")) {
+                collectCandidateFromArray(o.optJSONArray("taskList"), normalNames, adNames);
+                collectCandidateFromArray(o.optJSONArray("taskVOList"), normalNames, adNames);
+                continue;
+            }
+            JSONObject cfg = taskConfig(o);
+            if (cfg == null) {
+                continue;
+            }
+            String n = cfg.optString("name", "");
+            if (n.isEmpty()) {
+                n = cfg.optString("title", "");
+            }
+            n = n == null ? "" : n.trim();
+            if (n.isEmpty()) {
+                continue;
+            }
+            if (isAdTask(o)) {
+                adNames.add(n);
+            } else {
+                normalNames.add(n);
+            }
+        }
+    }
+
+    private static String awardPointOf(JSONObject cfg) {
+        if (cfg == null) {
+            return "";
+        }
+        JSONObject awardParam = cfg.optJSONObject("awardParam");
+        if (awardParam != null) {
+            return awardParam.optString("awardParamPoint", "");
+        }
+        JSONArray stages = cfg.optJSONArray("stageVOList");
+        if (stages != null && stages.length() > 0) {
+            JSONObject stage = stages.optJSONObject(0);
+            if (stage != null) {
+                JSONObject p = stage.optJSONObject("awardParam");
+                if (p != null) {
+                    return p.optString("awardParamPoint", "");
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String targetBusinessOf(JSONObject t, JSONObject cfg) {
+        JSONArray arr = t.optJSONArray("targetBusiness");
+        if (arr == null || arr.length() == 0) {
+            arr = cfg == null ? null : cfg.optJSONArray("targetBusiness");
+        }
+        if (arr != null && arr.length() > 0) {
+            return arr.optString(0, "");
+        }
+        String s = t.optString("targetBusiness", "");
+        if (s.isEmpty() && cfg != null) {
+            s = cfg.optString("targetBusiness", "");
+        }
+        return s == null ? "" : s;
+    }
+
+    private static int parseIntValue(Object v) {
+        if (v == null) {
+            return 0;
+        }
+        if (v instanceof Number) {
+            return ((Number) v).intValue();
+        }
+        try {
+            String s = String.valueOf(v).trim();
+            if (s.isEmpty()) {
+                return 0;
+            }
+            return (int) Double.parseDouble(s);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int parseIntSafe(String s) {
+        try {
+            return Integer.parseInt(s == null ? "" : s.trim());
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean isBrowseBusiness(String tb) {
+        return tb != null && tb.startsWith("BROWSE#") && tb.split("#").length >= 2;
+    }
+
+    /** 返回 {bizParam, bizSubType}，参数顺序与原浏览任务上报一致。 */
+    private static String[] splitBrowseBusiness(String tb) {
+        if (tb == null) {
             return null;
         }
-    }
-
-    /**
-     * 取数失败的处置。
-     * <p>原实现「取不到列表就置当日标记」，一次网络抖动或服务端繁忙(102)就让会员任务与广告任务
-     * 整天停摆；改为累计到上限才停手，既给临时失败留重试机会，也避免一直撞风控。
-     */
-    private void handleFetchFailure(String reason) {
-        int failures = Status.getIntFlagToday(INT_FLAG_SIGN_PAGE_FETCH_FAIL) + 1;
-        Status.setIntFlagToday(INT_FLAG_SIGN_PAGE_FETCH_FAIL, failures);
-        // 冷却落盘：只约束 signPageTaskList 自身；queryAllStatusTaskList 有独立的限流标记，不再受它牵连
-        Status.setIntFlagToday(INT_FLAG_FETCH_COOLDOWN,
-                (int) (System.currentTimeMillis() / 1000) + FETCH_FAIL_COOLDOWN_SEC);
-        if (failures >= MAX_FETCH_FAILURES) {
-            Status.flagToday(FLAG_SIGN_PAGE_TASK_FAILED);
-            Log.record("会员任务⏭️任务列表连续" + failures + "次获取失败(" + reason + ")，今日不再重试");
-        } else {
-            Log.i(TAG, "任务列表获取失败(" + reason + ")，第" + failures + "/" + MAX_FETCH_FAILURES + "次，冷却"
-                    + (FETCH_FAIL_COOLDOWN_SEC / 60) + "分钟后重试");
+        String[] p = tb.split("#");
+        if (p.length < 2 || !"BROWSE".equals(p[0])) {
+            return null;
         }
+        if (p.length > 2) {
+            return new String[]{p[2], p[1]};
+        }
+        return new String[]{p[1], p[0]};
     }
 
-    /** 服务端限流(1009「人气太旺」)：字段名各接口不统一，逐个兜一遍 */
-    private static boolean isRiskControl(JSONObject jo) {
+    private static boolean isDoneStatus(String status) {
+        return status.endsWith("AWARDED") || status.endsWith("FINISHED") || status.endsWith("RECEIVED")
+                || status.endsWith("COMPLETED") || status.endsWith("EXPIRED");
+    }
+
+    private static JSONObject resultMapOf(JSONObject jo) {
+        if (jo == null) {
+            return null;
+        }
+        JSONObject data = jo.optJSONObject("resultData");
+        JSONObject map = data == null ? null : data.optJSONObject("resultMap");
+        if (map == null) {
+            map = jo.optJSONObject("resultMap");
+        }
+        return map;
+    }
+
+    static boolean isSuccess(JSONObject jo) {
+        if (jo == null || isRiskControl(jo)) {
+            return false;
+        }
+        String rc = jo.optString("resultCode", "").trim();
+        if ("SUCCESS".equalsIgnoreCase(rc) || "100000000".equals(rc) || "100".equals(rc) || "200".equals(rc)) {
+            return true;
+        }
+        if ("100000000".equals(jo.optString("code", "").trim())) {
+            return true;
+        }
+        if (jo.optBoolean("success")) {
+            return true;
+        }
+        if (jo.has("error") && !jo.optString("error", "").isEmpty()) {
+            return false;
+        }
+        return jo.has("resultData")
+                || jo.has("availableTaskList") || jo.has("taskProcessVOList")
+                || jo.has("categoryTaskVOList") || jo.has("categoryTaskList")
+                || jo.has("taskHistoryList") || jo.has("taskHistoryVOList");
+    }
+
+    static boolean isRiskControl(JSONObject jo) {
         if (jo == null) {
             return false;
         }
-        String[] fields = {"error", "errorTip", "code", "resultCode"};
-        for (String field : fields) {
-            if ("1009".equals(jo.optString(field, ""))) {
+        for (String field : new String[]{"error", "errorTip", "code", "resultCode", "errorCode"}) {
+            if ("1009".equals(jo.optString(field, "").trim())) {
                 return true;
             }
         }
-        String msg = jo.optString("errorMessage", "");
-        return msg.contains("人气太旺");
+        String msg = jo.optString("errorMessage", "") + jo.optString("desc", "")
+                + jo.optString("resultDesc", "");
+        return msg.contains("人气太旺") || msg.contains("操作频繁") || msg.contains("访问过于频繁");
     }
 
-    /** 失败冷却期：直接跳过，不再发请求 */
-    private boolean isFetchCoolingDown() {
-        int until = Status.getIntFlagToday(INT_FLAG_FETCH_COOLDOWN);
-        if (until <= 0) {
-            return false;
-        }
-        if (System.currentTimeMillis() / 1000 < until) {
-            Log.i(TAG, "会员任务列表限流冷却中，本轮跳过");
-            return true;
-        }
-        return false;
+    private static void markRisk() {
+        Status.flagToday(FLAG_LIST_RISK);
     }
 
-    /** 跳过原因每日只记一次：排查「列表里有任务却一个都没做」时够用，又不至于每轮刷屏 */
+    private void setTaskCooldown(String name, long nowSec) {
+        Status.setIntFlagToday(KEY_TASK_COOLDOWN + name, (int) (nowSec + TASK_COOLDOWN_SEC));
+    }
+
     private void logSkipOnce(String flag, String message) {
         if (Status.hasFlagToday(flag)) {
             return;
@@ -242,370 +994,23 @@ public abstract class BaseAntMember extends ModelTask {
         Log.i(TAG, message);
     }
 
-    /**
-     * queryAllStatusTaskList 的成功判定。
-     * <p>该接口成功时只返回 {@code ariverRpcTraceId} + {@code availableTaskList}，没有 {@code success}
-     * 也没有 {@code resultCode}，用通用的 {@link MessageUtil#checkResultCode} 会一律判失败。
-     * 故以业务字段为准：无列表且不符合通用成功响应（如 1009 风控）时才算失败。
-     */
-    private static boolean isQueryAllTaskListOk(JSONObject jo) {
-        return jo.has("availableTaskList") || MessageUtil.checkResultCode(jo);
+    private void logOnceResult(String flag, String message) {
+        if (Status.hasFlagToday(flag)) {
+            return;
+        }
+        Status.flagToday(flag);
+        Log.other(message);
     }
 
-    /**
-     * 取 queryAllStatusTaskList（两类共用一次）。
-     */
-    private JSONObject fetchQueryAllStatusTaskList(boolean force) {
-        String uid = UserIdMap.getCurrentUid();
-        long now = System.currentTimeMillis();
-        // 不共用 signPageTaskList 的冷却窗口：那个窗口由它的失败写入，
-        // 共用会把可领任务列表一起拖停，正是解耦要避免的情况。
-        if (Status.hasFlagToday(FLAG_QUERY_ALL_TASK_FAILED)) {
-            Log.i(TAG, "今日可领任务列表被限流，跳过");
-            return null;
-        }
-        if (!force && cachedQueryAll != null && Objects.equals(cacheUid, uid) && (now - queryAllCacheTime) < CACHE_TTL) {
-            return cachedQueryAll;
-        }
-        // 当日可领任务已完成(列表为空)：后续轮次跳过，不再请求
-        if (Status.hasFlagToday(FLAG_QUERY_ALL_TASK_DONE)) {
-            Log.i(TAG, "今日无可做任务列表，跳过");
-            return null;
+    private static String multiplyAward(String awardPoint, int times) {
+        String base = awardPoint == null || awardPoint.isEmpty() ? "0" : awardPoint.trim();
+        if (times <= 1) {
+            return base;
         }
         try {
-            String rawJson = AntMemberRpcCall.queryAllStatusTaskList();
-            JSONObject jo = new JSONObject(rawJson);
-            TimeUtil.sleep(500);
-            if (!isQueryAllTaskListOk(jo)) {
-                if (isRiskControl(jo)) {
-                    Status.flagToday(FLAG_QUERY_ALL_TASK_FAILED);
-                    Log.record("会员任务⏭️可领任务列表被限流(1009)，今日不再重试");
-                } else {
-                    Log.i(TAG, "queryAllStatusTaskList 接口返回失败: "
-                            + StringUtil.truncate(jo.toString(), 160));
-                }
-                return null;
-            }
-            // 成功响应即缓存(即使 availableTaskList 为空)，确保广告路径复用、不再重复请求；空列表由 process 处理
-            cacheUid = uid;
-            cachedQueryAll = jo;
-            queryAllCacheTime = now;
-            return jo;
-        } catch (Throwable t) {
-            Log.err(TAG, "queryAllStatusTaskList err:", t);
-            return null;
+            return String.valueOf(Long.parseLong(base) * times);
+        } catch (Throwable ignored) {
+            return base + "*" + times;
         }
-    }
-
-    /** 解析 signPageTaskList 结果：登记任务名 + 遍历分类，按职责处理 */
-    private boolean processSignPageTaskList(JSONObject jo, boolean adOnly, Set<String> blacklist) {
-        boolean doubleCheck = false;
-        String label = labelFor(adOnly);
-        try {
-            JSONArray categoryTaskList = jo.optJSONArray("categoryTaskList");
-            if (categoryTaskList == null || categoryTaskList.length() == 0) {
-                Status.flagToday(FLAG_SIGN_PAGE_TASK_DONE);
-                Log.i(TAG, labelFor(adOnly) + "无可做任务列表");
-                return false;
-            }
-            for (int i = 0; i < categoryTaskList.length(); i++) {
-                JSONObject category = categoryTaskList.getJSONObject(i);
-                JSONArray taskList = category.optJSONArray("taskList");
-                if (taskList == null || taskList.length() == 0) {
-                    continue;
-                }
-                String type = category.optString("type");
-                // 登记任务名到黑名单候选项：signPageTaskList 的任务(含广告任务)不在其它列表里，否则设置页搜不到
-                for (int j = 0; j < taskList.length(); j++) {
-                    JSONObject task = taskList.optJSONObject(j);
-                    JSONObject cfg = task == null ? null : task.optJSONObject("taskConfigInfo");
-                    if (cfg == null && task != null) {
-                        cfg = task.optJSONObject("simpleTaskConfig");
-                    }
-                    if (cfg == null) {
-                        continue;
-                    }
-                    String taskName = cfg.optString("name", "");
-                    if (taskName.isEmpty()) {
-                        taskName = cfg.optString("title", "");
-                    }
-                    if (!taskName.isEmpty()) {
-                        // 两类黑名单的候选项分开收集
-                        if (isAdTask(task)) {
-                            AntMemberAdTaskListMap.add(taskName, taskName);
-                        } else {
-                            AntMemberTaskListMap.add(taskName, taskName);
-                        }
-                    }
-                }
-                if ("BROWSE".equals(type)) {
-                    doubleCheck = doBrowseTask(taskList, adOnly, blacklist) || doubleCheck;
-                } else {
-                    // 组类型不是 BROWSE，组内仍可能混着浏览类任务：如「做任务赚积分」的 TASK_CONV 组 type=OTHERS，
-                    // 里面的「逛一逛淘宝斗地主/消消乐」targetBusiness 是 BROWSE#UNLIMITED#xxx，按组过滤会整组丢掉。
-                    // 这里按任务自身的 targetBusiness 挑出浏览类交给 doBrowseTask，其余保持原样给扩展处理。
-                    JSONArray browseOnly = pickBrowseTask(taskList);
-                    if (browseOnly.length() > 0) {
-                        doubleCheck = doBrowseTask(browseOnly, adOnly, blacklist) || doubleCheck;
-                    }
-                    // 广告路径只处理 BROWSE 下的广告任务，非 BROWSE 分类的任务不是广告任务，跳过
-                    if (!adOnly) {
-                        ExtensionsHandle.handleAlphaRequest("antMember", "doMoreTask", category);
-                    }
-                }
-            }
-            // 空 map 不落盘，否则会覆盖掉磁盘上已有的任务名
-            if (!AntMemberTaskListMap.getMap().isEmpty()) {
-                AntMemberTaskListMap.save();
-            }
-            if (!AntMemberAdTaskListMap.getMap().isEmpty()) {
-                AntMemberAdTaskListMap.save();
-            }
-        } catch (Throwable t) {
-            Log.err(TAG, "processSignPageTaskList err:", t);
-        }
-        return doubleCheck;
-    }
-
-    /** 从任意分类里挑出 targetBusiness 首段为 BROWSE 的任务（分类的 type 不可靠时用） */
-    private static JSONArray pickBrowseTask(JSONArray taskList) {
-        JSONArray picked = new JSONArray();
-        for (int i = 0; i < taskList.length(); i++) {
-            JSONObject task = taskList.optJSONObject(i);
-            if (task == null) {
-                continue;
-            }
-            JSONObject cfg = task.optJSONObject("taskConfigInfo");
-            if (cfg == null) {
-                cfg = task.optJSONObject("simpleTaskConfig");
-            }
-            JSONArray targetBusinessArr = cfg == null ? null : cfg.optJSONArray("targetBusiness");
-            if (targetBusinessArr == null || targetBusinessArr.length() == 0) {
-                targetBusinessArr = task.optJSONArray("targetBusiness");
-            }
-            if (targetBusinessArr == null || targetBusinessArr.length() == 0) {
-                continue;
-            }
-            if (targetBusinessArr.optString(0, "").startsWith("BROWSE#")) {
-                picked.put(task);
-            }
-        }
-        return picked;
-    }
-
-    /** 解析 queryAllStatusTaskList 结果，按职责处理 */
-    private boolean processQueryAllStatusTaskList(JSONObject jo, boolean adOnly, Set<String> blacklist) {
-        boolean doubleCheck = false;
-        try {
-            JSONArray availableTaskList = jo.optJSONArray("availableTaskList");
-            if (availableTaskList == null || availableTaskList.length() == 0) {
-                Log.i(TAG, labelFor(adOnly) + "无可做任务列表");
-                Status.flagToday(FLAG_QUERY_ALL_TASK_DONE);
-                return false;
-            }
-            doubleCheck = doBrowseTask(availableTaskList, adOnly, blacklist);
-        } catch (Throwable t) {
-            Log.err(TAG, "processQueryAllStatusTaskList err:", t);
-        }
-        return doubleCheck;
-    }
-
-    // 浏览任务：会员任务与会员广告任务共用
-    private Boolean doBrowseTask(JSONArray taskList, boolean adOnly, Set<String> blacklist) {
-        boolean doubleCheck = false;
-        try {
-            for (int i = 0; i < taskList.length(); i++) {
-                JSONObject task = taskList.getJSONObject(i);
-                // 必须用 |= ：写成 doubleCheck = doubleCheck || doBrowseTask(...) 时，
-                // 前一个任务成功后右侧被短路，列表里后续任务不再执行
-                if (task.optBoolean("hybrid")) {
-                    int periodCurrentCount = Integer.parseInt(task.getJSONObject("extInfo").getString("PERIOD_CURRENT_COUNT"));
-                    int periodTargetCount = Integer.parseInt(task.getJSONObject("extInfo").getString("PERIOD_TARGET_COUNT"));
-                    int count = periodTargetCount > periodCurrentCount ? periodTargetCount - periodCurrentCount : 0;
-                    if (count > 0) {
-                        doubleCheck |= doBrowseTask(task, periodTargetCount, periodTargetCount, adOnly, blacklist);
-                    }
-                } else {
-                    doubleCheck |= doBrowseTask(task, 1, 1, adOnly, blacklist);
-                }
-            }
-        } catch (Throwable t) {
-            Log.err(TAG, "doBrowseTask err:", t);
-        }
-        return doubleCheck;
-    }
-
-    private Boolean doBrowseTask(JSONObject task, int left, int right, boolean adOnly, Set<String> blacklist) {
-        boolean doubleCheck = false;
-        String label = labelFor(adOnly);
-        try {
-            // 旧结构用 taskConfigInfo(name/id/awardParam/targetBusiness)，新结构改用 simpleTaskConfig(title/configId/stageVOList) 且 targetBusiness 提到 task 顶层
-            JSONObject taskConfigInfo = task.optJSONObject("taskConfigInfo");
-            JSONObject simpleTaskConfig = task.optJSONObject("simpleTaskConfig");
-            JSONObject config = taskConfigInfo != null ? taskConfigInfo : simpleTaskConfig;
-            if (config == null) {
-                Log.other(label + "⏭️跳过#缺少任务配置");
-                return false;
-            }
-            String name = config.optString("name", "");
-            if (name.isEmpty()) {
-                name = config.optString("title", "");
-            }
-            //黑名单任务跳过
-            if (blacklist.contains(name)) {
-                logSkipOnce("antmember::skipBlack::" + name, label + "⏭️跳过[" + name + "]#在黑名单");
-                return false;
-            }
-            Long id = config.has("id") ? config.optLong("id") : config.optLong("configId");
-            String awardParamPoint = taskAwardPoint(config);
-            JSONArray targetBusinessArr = config.optJSONArray("targetBusiness");
-            if (targetBusinessArr == null || targetBusinessArr.length() == 0) {
-                targetBusinessArr = task.optJSONArray("targetBusiness");
-            }
-            if (targetBusinessArr == null || targetBusinessArr.length() == 0) {
-                String tb = task.optString("targetBusiness", "");
-                if (!tb.isEmpty()) {
-                    targetBusinessArr = new JSONArray().put(tb);
-                }
-            }
-            boolean isAd = isAdTask(task);
-            if (adOnly) {
-                // 仅处理广告任务的路径：非广告任务直接跳过，交给会员路径
-                if (!isAd) {
-                    return false;
-                }
-            } else {
-                // 会员路径：广告任务交给广告路径处理，这里跳过；广告路径未开启时任务会被静默丢弃，留一条当日痕迹
-                if (isAd) {
-                    logSkipOnce("antmember::skipAdRoute::" + name, label + "⏭️跳过[" + name + "]#属广告任务，交广告路径处理");
-                    return false;
-                }
-            }
-            if (targetBusinessArr == null || targetBusinessArr.length() == 0) {
-                // 走到这里说明是广告任务(仅广告路径会进入)，走广告任务申请->等待->完成流程
-                if (isAd) {
-                    return doAdTask(task, config, name, awardParamPoint);
-                }
-                Log.other(label + "⏭️跳过[" + name + "]#无 targetBusiness 配置");
-                return false;
-            }
-            String targetBusiness = targetBusinessArr.getString(0);
-            // targetBusiness 格式为 bizType#bizSubType#bizParam，第 1 段是 bizType。
-            // 仅处理 BROWSE 类任务：其它类型（如 CALL_APP）与 executeTask 固定的 bizType=BROWSE
-            // 组合不被服务端支持，跳过并打当日标记，避免每轮 applyTask/executeTask 反复失败刷屏
-            String[] targetBusinessArray = targetBusiness.split("#");
-            if (targetBusinessArray.length < 2 || !"BROWSE".equals(targetBusinessArray[0])) {
-                String bizType = targetBusinessArray.length > 0 ? targetBusinessArray[0] : "";
-                if (!Status.hasFlagToday("antmember::skipBizType::" + name)) {
-                    Log.other(label + "⏭️跳过[" + name + "]#非浏览类任务(" + bizType + ")");
-                    Status.flagToday("antmember::skipBizType::" + name);
-                }
-                return false;
-            }
-            for (int i = left; i <= right; i++) {
-                JSONObject jo = new JSONObject(AntMemberRpcCall.applyTask(name, id));
-                TimeUtil.sleep(300);
-                if (!MessageUtil.checkResultCode(TAG, jo)) {
-                    logSkipOnce("antmember::applyFail::" + name, label + "⏭️跳过[" + name + "]#申请失败: "
-                            + StringUtil.truncate(jo.toString(), 160));
-                    //检查并标记黑名单任务
-                    MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", name, jo);
-                    continue;
-                }
-                String bizParam;
-                String bizSubType;
-                if (targetBusinessArray.length > 2) {
-                    bizParam = targetBusinessArray[2];
-                    bizSubType = targetBusinessArray[1];
-                } else {
-                    bizParam = targetBusinessArray[1];
-                    bizSubType = targetBusinessArray[0];
-                }
-                jo = new JSONObject(AntMemberRpcCall.executeTask(bizParam, bizSubType));
-                TimeUtil.sleep(300);
-                if (!MessageUtil.checkResultCode(TAG, jo)) {
-                    logSkipOnce("antmember::execFail::" + name, label + "⏭️跳过[" + name + "]#上报失败: "
-                            + StringUtil.truncate(jo.toString(), 160));
-                    //检查并标记黑名单任务
-                    MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberTaskList", name, jo);
-                    continue;
-                }
-                String ex = left == right && left == 1 ? "" : "(" + (i + 1) + "/" + right + ")";
-                Log.other(label + "🎖️完成[" + name + ex + "]#获得[" + awardParamPoint + "积分]");
-                doubleCheck = true;
-            }
-        } catch (Throwable t) {
-            Log.err(TAG, "doBrowseTask err:", t);
-        }
-        return doubleCheck;
-    }
-
-    // 广告任务: 申请(applyAdTask) -> 等待浏览时长 -> 完成(finishAdTask)
-    private Boolean doAdTask(JSONObject task, JSONObject config, String name, String awardParamPoint) {
-        String label = labelFor(true);
-        try {
-            JSONObject extMap = task.optJSONObject("lightsAdExtMap");
-            if (extMap == null) {
-                Log.record(label + "⏭️跳过[" + name + "]#广告任务缺少扩展参数");
-                // 结构缺参数重试也不会变，按连续确认记账
-                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberAdTaskList", "会员广告任务", name);
-                return false;
-            }
-            String bizId = extMap.optString("bizId", "");
-            String adId = extMap.optString("adId", "");
-            if (bizId.isEmpty() || adId.isEmpty()) {
-                Log.record(label + "⏭️跳过[" + name + "]#广告任务缺少bizId/adId");
-                MessageUtil.MarkTaskBlackListConfirm("AntMember", "AntMemberAdTaskList", "会员广告任务", name);
-                return false;
-            }
-            int awardNum = 0;
-            try {
-                awardNum = Integer.parseInt(awardParamPoint);
-            } catch (Throwable ignored) {
-            }
-            JSONObject applyJo = new JSONObject(AntMemberRpcCall.applyAdTask(bizId, adId, awardNum, extMap));
-            if (!isAdTaskOk(applyJo)) {
-                Log.record(label + "⏭️跳过[" + name + "]#广告任务申请失败");
-                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", name, applyJo);
-                return false;
-            }
-            // 广告任务需浏览一段时间(约15秒)后才能完成
-            int browseSeconds = config.optInt("browseSeconds", 15);
-            TimeUtil.sleep(Math.max(browseSeconds, 15) * 1000L);
-            JSONObject finishJo = new JSONObject(AntMemberRpcCall.finishAdTask(bizId));
-            if (!isAdTaskOk(finishJo)) {
-                Log.record(label + "⏭️跳过[" + name + "]#广告任务完成失败");
-                MessageUtil.checkResultCodeAndMarkTaskBlackList("AntMemberAdTaskList", name, finishJo);
-                return false;
-            }
-            Log.other(label + "🎖️完成[" + name + "]#获得[" + awardNum + "积分]");
-            return true;
-        } catch (Throwable t) {
-            Log.err(TAG, "doAdTask err:", t);
-        }
-        return false;
-    }
-
-    private boolean isAdTaskOk(JSONObject jo) {
-        return jo.optBoolean("success") || "SUCCESS".equals(jo.optString("resultCode"));
-    }
-
-    // 任务积分：旧结构 awardParam.awardParamPoint，新结构 stageVOList[0].awardParam.awardParamPoint
-    private String taskAwardPoint(JSONObject config) {
-        JSONObject awardParam = config.optJSONObject("awardParam");
-        if (awardParam != null) {
-            return awardParam.optString("awardParamPoint", "");
-        }
-        JSONArray stageVOList = config.optJSONArray("stageVOList");
-        if (stageVOList != null && stageVOList.length() > 0) {
-            JSONObject stage = stageVOList.optJSONObject(0);
-            if (stage != null) {
-                JSONObject stageAwardParam = stage.optJSONObject("awardParam");
-                if (stageAwardParam != null) {
-                    return stageAwardParam.optString("awardParamPoint", "");
-                }
-            }
-        }
-        return "";
     }
 }

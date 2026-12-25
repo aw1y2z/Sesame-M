@@ -184,10 +184,7 @@ public class AntMember extends BaseAntMember {
                         Status.flagToday("MemberTask::queryPointCertDone");
                     }
                 }
-                // 两个列表各自限流，互不门控：「可领任务」列表才是浏览任务的主要来源，
-                // 不能因为 signPageTaskList 被限流就整体跳过
-                runSignPageTaskList(false, AntMemberTaskList.getValue());
-                runQueryAllStatusTaskList(false, AntMemberTaskList.getValue());
+                runMemberTaskList(false, AntMemberTaskList.getValue());
             }
             if (enableAdTask.getValue()) {
                 if (AutoAntMemberAdTaskList.getValue()) {
@@ -203,9 +200,8 @@ public class AntMember extends BaseAntMember {
                     whiteList.add("攒积分");
                     MessageUtil.syncTaskBlackList("会员广告任务", "AntMemberAdTaskList", blackList, whiteList, AntMemberAdTaskList);
                 }
-                // 广告任务：复用会员任务的取数结果(共享缓存)，只处理 adTask=true 且无 targetBusiness 的任务
-                runSignPageTaskList(true, AntMemberAdTaskList.getValue());
-                runQueryAllStatusTaskList(true, AntMemberAdTaskList.getValue());
+                // 广告任务：复用列表取数结果(共享缓存)，只处理广告类任务
+                runMemberTaskList(true, AntMemberAdTaskList.getValue());
             }
             
             if (!Status.hasFlagToday("MemberTask::memberPointExchangeBenefitDone")) {
@@ -300,29 +296,27 @@ public class AntMember extends BaseAntMember {
                 }
                 while (hasNextPage);
                 
-                jo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskList());
-                if (MessageUtil.checkResultCode(TAG, jo)) {
-                    JSONArray availableTaskList = jo.optJSONArray("availableTaskList");
-                    if (availableTaskList != null) {
-                        for (int i = 0; i < availableTaskList.length(); i++) {
-                            JSONObject task = availableTaskList.optJSONObject(i);
-                            JSONObject taskConfigInfo = task == null ? null : task.optJSONObject("taskConfigInfo");
-                            String name = taskConfigInfo == null ? "" : taskConfigInfo.optString("name", "");
-                            if (!name.isEmpty()) {
-                                AntMemberTaskListMap.add(name, name);
-                            }
-                        }
+                // 新接口为主、旧接口兼容兜底；只补候选，不改已选黑名单
+                JSONObject taskListJo = null;
+                try {
+                    taskListJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
+                } catch (Throwable ignored) {
+                }
+                if (!BaseAntMember.isSuccess(taskListJo)) {
+                    try {
+                        taskListJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskList());
+                    } catch (Throwable ignored) {
                     }
-                    JSONArray taskHistoryList = jo.optJSONArray("taskHistoryList");
-                    if (taskHistoryList != null) {
-                        for (int i = 0; i < taskHistoryList.length(); i++) {
-                            JSONObject task = taskHistoryList.optJSONObject(i);
-                            JSONObject taskConfigInfo = task == null ? null : task.optJSONObject("taskConfigInfo");
-                            String name = taskConfigInfo == null ? "" : taskConfigInfo.optString("name", "");
-                            if (!name.isEmpty()) {
-                                AntMemberTaskListMap.add(name, name);
-                            }
-                        }
+                }
+                if (BaseAntMember.isSuccess(taskListJo)) {
+                    Set<String> normalNames = new LinkedHashSet<>();
+                    Set<String> adNames = new LinkedHashSet<>();
+                    BaseAntMember.collectCandidateNames(taskListJo, normalNames, adNames);
+                    for (String name : normalNames) {
+                        AntMemberTaskListMap.add(name, name);
+                    }
+                    for (String name : adNames) {
+                        AntMemberAdTaskListMap.add(name, name);
                     }
                 }
                 
