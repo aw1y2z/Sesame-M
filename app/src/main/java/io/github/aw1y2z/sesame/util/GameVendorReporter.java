@@ -118,6 +118,7 @@ public final class GameVendorReporter {
                 case "ewan": success = reportEwan(meta, appId, action, authCode); break;
                 case "ckppx": success = reportCkppx(meta, action, authCode); break;
                 case "msqyj": success = reportMsqyj(meta, appId, action, authCode); break;
+                case "aidalan": success = reportAidalan(meta, appId, action, authCode); break;
                 case "mg": success = reportMg(meta, appId, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
@@ -871,6 +872,136 @@ public final class GameVendorReporter {
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
+    }
+
+    /** aidalan（天命行者）：thirdOpenAuthorize 换 open_id → miniGame/gameAction。 */
+    private static boolean reportAidalan(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String gameId = paramOr(appId, "gameId", "200007250");
+        String gameName = paramOr(appId, "gameName", meta.name == null ? "" : meta.name);
+        String gameVer = paramOr(appId, "gameVer", meta.version == null || meta.version.isEmpty() ? "1.2.124" : meta.version);
+        String sdkVer = paramOr(appId, "sdkVer", "1.9.9");
+        String appKey = paramOr(appId, "appKey", "abcc5ca15e4a138a39cf65c59ab09c71");
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        String virtualCode = new SimpleDateFormat("yyyyMMddHHmmss", Locale.CHINA).format(new Date())
+                + "-" + (1000000000 + RANDOM.nextInt(900000000)) + "--" + (10000000 + RANDOM.nextInt(90000000));
+
+        JSONObject game = new JSONObject();
+        game.put("game_id", gameId);
+        game.put("game_name", gameName);
+        game.put("game_ver", gameVer);
+
+        JSONObject device = new JSONObject();
+        device.put("screen_height", 2400);
+        device.put("screen_width", 1080);
+        device.put("device_id", "h5");
+        device.put("ios_idfa", "");
+        device.put("android_imei", "");
+        device.put("android_adv_id", "");
+        device.put("android_id", "");
+        device.put("device_name", "Android");
+        device.put("os_ver", "undefined");
+        device.put("sdk_ver", sdkVer);
+        device.put("package_name", gameName);
+        device.put("os_type", Build.VERSION.RELEASE == null ? "17" : Build.VERSION.RELEASE);
+        device.put("net_type", "0");
+        device.put("user_agent", "");
+        device.put("imsi", "");
+        device.put("wifi_name", "");
+        device.put("mac", "");
+        device.put("brand", "undefined");
+        device.put("model", Build.MODEL == null ? "" : Build.MODEL);
+        device.put("battery_level", "");
+        device.put("screen_brightness", 0);
+        device.put("virtual_code", virtualCode);
+        JSONObject mini = new JSONObject();
+        mini.put("channel", channel);
+        JSONObject extra = new JSONObject();
+        extra.put("minigame", mini);
+        extra.put("minigame_scene", "");
+        device.put("extra", extra.toString());
+
+        JSONObject channelPlatform = new JSONObject();
+        channelPlatform.put("ad_id", "minigames");
+        channelPlatform.put("ios_channel_ad_id", "");
+        channelPlatform.put("clue_token", "");
+
+        JSONObject login = new JSONObject();
+        login.put("game", game);
+        login.put("device", device);
+        JSONObject other = new JSONObject();
+        other.put("client_time_zone", "+ 08:00");
+        other.put("client_ts", System.currentTimeMillis() / 1000L);
+        login.put("other", other);
+        login.put("channel_platform", channelPlatform);
+        JSONObject verify = new JSONObject();
+        verify.put("third_open_id", "");
+        verify.put("flag", 41);
+        verify.put("code", authCode);
+        login.put("verify", verify);
+        login.put("sign", aidalanSign(login, appKey));
+        Map<String, String> jsonHeaders = new LinkedHashMap<>();
+        jsonHeaders.put("Content-Type", "application/json; charset=utf-8");
+        String loginResp = post("https://member.aidalan.com/v2/oauth/thirdOpenAuthorize",
+                login.toString(), jsonHeaders);
+        JSONObject lj = new JSONObject(loginResp);
+        JSONObject lc = lj.optJSONObject("content");
+        String openId = lc == null ? "" : lc.optString("open_id");
+        if (lj.optInt("ret") != 1 || openId.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#aidalan 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+
+        JSONObject report = new JSONObject();
+        report.put("game", game);
+        report.put("device", device);
+        JSONObject other2 = new JSONObject();
+        other2.put("client_time_zone", "+ 08:00");
+        other2.put("client_ts", System.currentTimeMillis() / 1000L);
+        report.put("other", other2);
+        report.put("channel_platform", channelPlatform);
+        JSONObject verify2 = new JSONObject();
+        verify2.put("action_code", action);
+        verify2.put("action_finish_channel", channel);
+        verify2.put("open_id", openId);
+        verify2.put("type", 41);
+        report.put("verify", verify2);
+        report.put("sign", aidalanSign(report, appKey));
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post("https://game.aidalan.com/v1/miniGame/gameAction",
+                report.toString(), jsonHeaders);
+        boolean ok = new JSONObject(resp).optInt("ret") == 1;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    /** aidalan 签名：统计整段 JSON 中各字母数字字符出现次数，按 A-Za-z0-9 顺序拼接后加 appKey 取 md5。 */
+    private static String aidalanSign(JSONObject body, String appKey) throws Exception {
+        String raw = body.toString();
+        StringBuilder sb = new StringBuilder();
+        for (char c = 'A'; c <= 'Z'; c++) {
+            sb.append(countChar(raw, c));
+        }
+        for (char c = 'a'; c <= 'z'; c++) {
+            sb.append(countChar(raw, c));
+        }
+        for (char c = '0'; c <= '9'; c++) {
+            sb.append(countChar(raw, c));
+        }
+        return md5(sb.toString() + appKey);
+    }
+
+    private static int countChar(String s, char c) {
+        int n = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == c) {
+                n++;
+            }
+        }
+        return n;
     }
 
     private static void putLoginProp(JSONObject body, Map<String, String> props, String k, String v)
