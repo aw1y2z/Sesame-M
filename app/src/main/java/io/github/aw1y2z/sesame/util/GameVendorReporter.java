@@ -115,6 +115,7 @@ public final class GameVendorReporter {
                 case "nebulamy": success = reportNebulaMy(meta, appId, action, authCode); break;
                 case "mihuangame": success = reportMihuangame(meta, appId, action, authCode); break;
                 case "moxigame": success = reportMoxigame(meta, appId, action, authCode); break;
+                case "ewan": success = reportEwan(meta, appId, action, authCode); break;
                 case "cpchxapi": success = reportCpchx(meta, appId, action, authCode, headers); break;
                 case "hnycgames": success = reportHnyc(meta, action, authCode, headers); break;
                 case "dianli100": success = reportDianli100(meta, appId, action, authCode, headers); break;
@@ -775,6 +776,127 @@ public final class GameVendorReporter {
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
     }
+
+    /** ewan（疯狂水世界）：协议 300003 登录换 mopenid → 300026 动作上报，body 为 base64(URL编码 JSON)。 */
+    private static boolean reportEwan(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String ewanAppId = paramOr(appId, "appid", "26028759");
+        String aid = paramOr(appId, "aid", "14021588");
+        String packetId = paramOr(appId, "packetid", "70000410");
+        String cid = paramOr(appId, "cid", "1711");
+        String gameVersion = paramOr(appId, "gameversion", "1.0.0");
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        String deviceCode;
+        synchronized (GameVendorReporter.class) {
+            if (EWAN_DEVICE_CODE == null || EWAN_DEVICE_CODE.isEmpty()) {
+                EWAN_DEVICE_CODE = randomHexUpper(32);
+            }
+            deviceCode = EWAN_DEVICE_CODE;
+        }
+        String adInfo = Base64.encodeToString(nebulaEncodeUriComponent(
+                new JSONObject().put("channel", channel).toString())
+                .getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+        JSONObject safeArea = new JSONObject();
+        safeArea.put("bottom", 872);
+        safeArea.put("height", 828);
+        safeArea.put("left", 0);
+        safeArea.put("right", 392);
+        safeArea.put("top", 44);
+        safeArea.put("width", 392);
+        JSONObject login = new JSONObject();
+        login.put("pixelRatio", 2.75);
+        login.put("screenWidth", 1080);
+        login.put("screenHeight", 2400);
+        login.put("windowWidth", 392);
+        login.put("windowHeight", 872);
+        login.put("language", "zh_CN");
+        login.put("version", "12.12.66.8000");
+        login.put("platform", "Android");
+        login.put("phoneModel", Build.MODEL == null ? "" : Build.MODEL);
+        login.put("safeArea", safeArea);
+        login.put("screenTop", 0);
+        login.put("screenType", "COMPACT");
+        login.put("statusBarHeight", 44);
+        login.put("SDKVersion", "2.2.19");
+        login.put("model", Build.MODEL == null ? "" : Build.MODEL);
+        login.put("system", Build.VERSION.RELEASE == null ? "" : Build.VERSION.RELEASE);
+        login.put("isIphoneXSeries", false);
+        login.put("isPC", false);
+        login.put("ttvisitback", 0);
+        login.put("shareposition", 0);
+        login.put("shareserverid", "");
+        login.put("shareroleid", "");
+        login.put("traceId", adInfo);
+        login.put("startupArgs", adInfo);
+        login.put("appid", ewanAppId);
+        login.put("aid", aid);
+        login.put("packetid", packetId);
+        login.put("linkid", packetId);
+        login.put("cid", cid);
+        login.put("channelid", cid);
+        login.put("gameversion", gameVersion);
+        login.put("devicecode", deviceCode);
+        login.put("placingpopup", "1");
+        login.put("userActiveFlagSwitch", 0);
+        login.put("enableCouponPay", 0);
+        login.put("isauthoriza", 0);
+        login.put("openid", "");
+        login.put("protocol", "300003");
+        login.put("code", authCode);
+        login.put("adinfo", adInfo);
+        login.put("channelType", "1");
+        JSONObject lr = ewanPost(login);
+        if (lr == null || lr.optInt("status", -1) != 200) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#ewan 登录失败，响应="
+                    + (lr == null ? "null" : shorten(lr.toString())));
+            return false;
+        }
+        String mOpenId = lr.optString("mopenid", "");
+        if (mOpenId.isEmpty()) {
+            return false;
+        }
+        JSONObject report = new JSONObject();
+        report.put("protocol", "300026");
+        report.put("appid", ewanAppId);
+        report.put("openid", mOpenId);
+        report.put("actioncode", action);
+        report.put("actionfinishchannel", channel);
+        report.put("giftnum", aid + "|" + mOpenId + "|" + System.currentTimeMillis());
+        report.put("platform", "android");
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        JSONObject rr = ewanPost(report);
+        boolean ok = rr != null && rr.optInt("status", -1) == 200;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + (rr == null ? "null" : shorten(rr.toString()))));
+        return ok;
+    }
+
+    private static JSONObject ewanPost(JSONObject payload) {
+        try {
+            String encoded = nebulaEncodeUriComponent(payload.toString());
+            String body = Base64.encodeToString(encoded.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+            Map<String, String> headers = new LinkedHashMap<>();
+            headers.put("Content-Type", "text/plain");
+            String resp = post("https://minigame.ewan.cn/minigame", body, headers);
+            if (resp == null) {
+                return null;
+            }
+            String trimmed = resp.replaceAll("\\s+", "");
+            if (trimmed.startsWith("{")) {
+                return new JSONObject(trimmed);
+            }
+            String decoded = new String(Base64.decode(trimmed, Base64.DEFAULT), StandardCharsets.UTF_8);
+            decoded = java.net.URLDecoder.decode(decoded, "UTF-8");
+            return new JSONObject(decoded);
+        } catch (Throwable t) {
+            Log.debug("游戏任务⏭️ewan 请求异常:" + t.getMessage());
+            return null;
+        }
+    }
+
+    private static volatile String EWAN_DEVICE_CODE;
 
     /** 米数，赵云与阿斗：sys/user/login 换 authentication → sys/alipay/submit。 */
     private static boolean reportMihuangame(Meta meta, String appId, String action,
