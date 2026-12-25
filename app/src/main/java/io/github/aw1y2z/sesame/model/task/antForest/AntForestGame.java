@@ -47,8 +47,9 @@ public final class AntForestGame {
     private static final int ENERGY_RAIN_CARD_OR_GRANT = 70;
     private static final int ENERGY_RAIN_BY_GAME = 50;
 
-    /** 等待 50g 游戏局额度下发的轮询轮数：单次间隔随机 6~12 秒，拉长间隔后仍保留足够下发窗口 */
-    private static final int ENERGY_RAIN_GRANT_ROUNDS = 6;
+    /** 救援队上报后等待游戏局额度下发：服务端异步推进，轮询几轮 */
+    private static final long ENERGY_RAIN_GRANT_INTERVAL_MS = 3000L;
+    private static final int ENERGY_RAIN_GRANT_ROUNDS = 3;
 
     /** 一轮最多开几局：五来源各一次，余一局防受赠叠加 */
     private static final int ENERGY_RAIN_MAX_ROUNDS_PER_RUN = 6;
@@ -60,9 +61,14 @@ public final class AntForestGame {
      */
     private static final String SLJYD_FLAG = "forest::sljydReported";
 
+    /** 当日已上报但尚在等待游戏局额度下发：未置位说明已完结/无需等待，后续轮次不再空等 */
+    private static final String SLJYD_WAIT_FLAG = "forest::sljydWaitQuota";
+
     /** 任务项已从列表移除：表示已完成，勿当失败重试 */
     private static final String SLJYD_MISSING = "MISSING";
 
+    /** 救援队上报后的状态回读轮询：只作旁证，命中非待办即返回 */
+    private static final long SLJYD_PROBE_INTERVAL_MS = 2000L;
     /** 旁证只读回读次数：只查列表不发请求，命中非待办即提前退出 */
     private static final int SLJYD_PROBE_ROUNDS = 2;
 
@@ -201,14 +207,8 @@ public final class AntForestGame {
             for (int i = 0; i < bubbleEnergyList.length(); i++) {
                 sum += bubbleEnergyList.getInt(i);
             }
-            // 50g 局需对齐官方「准备倒计时 + playtime」时长；其余局已验证不弹风控，保持原随机节奏
-            if (sum == ENERGY_RAIN_BY_GAME) {
-                TimeUtil.sleep(jo.getJSONObject("difficultyInfo").optInt("playtime", 15) * 1000L
-                        + randomRangeMs(2_000L, 3_000L));
-            } else {
-                // 结算参数无点击轨迹，时长是唯一能体现不是机器的特征，故随机化
-                TimeUtil.sleep(5000L + (long) (Math.random() * 5000L));
-            }
+            // 结算参数无点击轨迹，时长随机化即可（50g 也统一按 5~10s）
+            TimeUtil.sleep(5000L + (long) (Math.random() * 5000L));
             jo = new JSONObject(AntForestRpcCall.energyRainSettlement(sum, token));
             if (!MessageUtil.checkResultCode(TAG, jo)) {
                 return -1;
@@ -340,8 +340,14 @@ public final class AntForestGame {
             }
             // SLJYD_FLAG 只挡重复上报，不挡「把已下发的额度开掉」
             if (!Status.hasFlagToday(SLJYD_FLAG)) {
-                checkAndDoEndGameTask();
-                TimeUtil.sleep(randomRangeMs(10_000L, 8_000L));
+                if (!checkAndDoEndGameTask()) {
+                    // 救援队已完结或无需上报：今日不会再有新的游戏局额度，不再空等也不误报未下发
+                    return;
+                }
+                TimeUtil.sleep(4000);
+            } else if (!Status.hasFlagToday(SLJYD_WAIT_FLAG)) {
+                // 已完结且不是在等上报后的异步下发：直接收工，避免每轮空等并误报未下发
+                return;
             }
             // 额度异步下发，按随机间隔轮询；没等到也不打标记，下一轮再来
             for (int round = 0; round < ENERGY_RAIN_GRANT_ROUNDS; round++) {
@@ -350,7 +356,7 @@ public final class AntForestGame {
                     drainEnergyRainQuota();
                     return;
                 }
-                TimeUtil.sleep(randomRangeMs(6_000L, 6_000L));
+                TimeUtil.sleep(ENERGY_RAIN_GRANT_INTERVAL_MS);
             }
             Log.record("能量雨🌧️游戏局额度未下发#下次运行重试");
         } catch (Throwable th) {
@@ -376,10 +382,6 @@ public final class AntForestGame {
         } catch (Throwable th) {
             Log.err(TAG, "drainEnergyRainQuota err:", th);
         }
-    }
-
-    private static long randomRangeMs(long minMs, long spanMs) {
-        return minMs + (long) (Math.random() * spanMs);
     }
 
     /**
@@ -431,20 +433,26 @@ public final class AntForestGame {
                 || (status != null && !"TODO".equals(status) && !"NOT_TRIGGER".equals(status));
     }
 
-    public static void checkAndDoEndGameTask() {
+    /**
+     * 检查并上报森林救援队（GAME_DONE_SLJYD）。
+     *
+     * @return true 表示刚上报或状态未知，游戏局额度可能异步下发，调用方应继续等待；
+     *         false 表示已完结/无需上报（今日额度已领或不会再有），调用方不应再空等
+     */
+    public static boolean checkAndDoEndGameTask() {
         try {
             // 1. 查询游戏任务列表
             String response = AntForestRpcCall.queryEnergyRainEndGameList();
             JSONObject jo = new JSONObject(response);
             if (!MessageUtil.checkResultCode(TAG, jo)) {
-                return;
+                return false;
             }
             boolean needInit = jo.optBoolean("needInitTask", false);
             if (!jo.has("energyRainEndGameGroupTask") && !needInit) {
                 // 无任务组且未要求接入 = 已做完或今天没下发，置位以免每轮重复查
                 Status.flagToday(SLJYD_FLAG);
                 Log.record("森林救援队🐱无未完结任务组#今日跳过");
-                return;
+                return false;
             }
 
             // 2. 初始化新任务（需要接入森林救援队）
@@ -453,7 +461,7 @@ public final class AntForestGame {
                 String initResStr = AntForestRpcCall.initTask("GAME_DONE_SLJYD");
                 JSONObject initRes = new JSONObject(initResStr);
                 if (!MessageUtil.checkResultCode(TAG, initRes)) {
-                    return;
+                    return false;
                 }
             }
 
@@ -463,7 +471,7 @@ public final class AntForestGame {
             if (!needInit && SLJYD_MISSING.equals(sljydStatus)) {
                 Status.flagToday(SLJYD_FLAG);
                 Log.record("森林救援队🐱已完结#任务项已从列表移除");
-                return;
+                return false;
             }
 
             boolean shouldReport = needInit
@@ -471,27 +479,29 @@ public final class AntForestGame {
                     || "NOT_TRIGGER".equals(sljydStatus);
 
             if (shouldReport) {
-                // 刚接入任务先留出小游戏加载启动时间；每次动作上报后拉长随机间隔再回读，避免短时间连刷动作与高频查列表
-                TimeUtil.sleep(needInit ? randomRangeMs(8_000L, 7_000L) : randomRangeMs(3_000L, 3_000L));
+                // 每发一次就回读一次状态：达成所需次数协议未给出，以真实推进为准、不按固定次数硬发。
+                // 必须同步——异步版会让回读抢在请求之前，读到旧状态。
                 final String[] after = {sljydStatus};
                 int successes = GameTask.Forest_sljyd.reportSync("森林救援队", 1, null, () -> {
-                    TimeUtil.sleep(randomRangeMs(12_000L, 8_000L));
+                    TimeUtil.sleep(SLJYD_PROBE_INTERVAL_MS);
                     after[0] = queryEnergyRainSljydStatus();
                     return isSljydDone(after[0]);
                 });
                 if (successes <= 0) {
                     // 一次都没发出去，不打标记，下一轮可再试
                     Log.record("森林救援队🐱上报失败#下次运行重试");
-                    return;
+                    return false;
                 }
                 // 上报发出即置位：状态推进是异步的，没确认也不能每轮重发外网请求
                 Status.flagToday(SLJYD_FLAG);
+                // 刚上报：游戏局额度可能异步下发，后续轮次仍需保留等待窗口
+                Status.flagToday(SLJYD_WAIT_FLAG);
                 if (isSljydDone(after[0])) {
                     Log.record("森林救援队🐱已完成[" + successes + "次上报](状态:" + after[0] + ")");
                 } else {
                     // 未推进时只读回读几轮作旁证，不额外发请求
                     for (int round = 0; round < SLJYD_PROBE_ROUNDS; round++) {
-                        TimeUtil.sleep(randomRangeMs(3_000L, 2_000L));
+                        TimeUtil.sleep(SLJYD_PROBE_INTERVAL_MS);
                         after[0] = queryEnergyRainSljydStatus();
                         if (isSljydDone(after[0])) {
                             break;
@@ -499,7 +509,7 @@ public final class AntForestGame {
                     }
                     Log.i(TAG, "森林救援队🐱上报已发出[" + successes + "次]，状态暂未推进(" + after[0] + ")");
                 }
-                return;
+                return true;
             }
             if (sljydStatus == null) {
                 // 响应残缺（接口失败/字段缺失），判断不了状态：不置完成标记，下一轮继续试，但一天只提示一次
@@ -507,12 +517,14 @@ public final class AntForestGame {
                     Status.flagToday(SLJYD_NO_STATUS_FLAG);
                     Log.record("森林救援队🐱未取到任务状态#下次运行重试");
                 }
-                return;
+                return true;
             }
             Log.record("森林救援队🐱无需上报(状态:" + sljydStatus + ")，今日跳过");
             Status.flagToday(SLJYD_FLAG);
+            return false;
         } catch (Throwable th) {
             Log.printStackTrace("执行能量雨后续任务出错:", th);
+            return false;
         }
     }
 
