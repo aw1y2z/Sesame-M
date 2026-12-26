@@ -4,9 +4,13 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.util.Calendar;
+
 import io.github.aw1y2z.sesame.util.Log;
 import io.github.aw1y2z.sesame.util.MessageUtil;
 import io.github.aw1y2z.sesame.util.Statistics;
+import io.github.aw1y2z.sesame.util.Status;
+import io.github.aw1y2z.sesame.util.TimeUtil;
 
 /**
  * 1V1 能量挑战：自动开启、查询对局、领取奖励。
@@ -15,6 +19,7 @@ import io.github.aw1y2z.sesame.util.Statistics;
 public final class AntForestPvp {
 
     private static final String TAG = AntForestV2.class.getSimpleName();
+    private static final String CHANGE_DEFENDER_FLAG = "Forest::pvpChangeDefender";
 
     private AntForestPvp() {
     }
@@ -91,6 +96,100 @@ public final class AntForestPvp {
             Log.err(TAG, "queryPvpHomeInfo err:", th);
         }
 
+    }
+
+    /** 到最晚不敌时间后，若我方能量仍少于对手且持有换对手卡，则自动换一次对手。 */
+    public static void changeDefenderIfNeeded(int latestChangeHour) {
+        try {
+            if (Calendar.getInstance().get(Calendar.HOUR_OF_DAY) < latestChangeHour) {
+                return;
+            }
+            if (Status.hasFlagToday(CHANGE_DEFENDER_FLAG)) {
+                return;
+            }
+            JSONObject home = new JSONObject(AntForestRpcCall.queryPvpHomeInfo());
+            if (!MessageUtil.checkResultCode(TAG, home)) {
+                return;
+            }
+            if (!home.optBoolean("hasSwitchDefenderEntry", false)) {
+                return;
+            }
+            JSONObject battleRecord = home.optJSONObject("currentEnergyPvpBattleRecord");
+            if (battleRecord == null) {
+                return;
+            }
+            if (!"PROGRESSING".equals(battleRecord.optString("battleStatus", ""))) {
+                return;
+            }
+            String defenderId = battleRecord.optString("defenderId", "");
+            int attackerEnergy = battleRecord.optInt("attackerEnergy", 0);
+            int defenderEnergy = battleRecord.optInt("defenderEnergy", 0);
+            if (defenderId.isEmpty() || attackerEnergy >= defenderEnergy) {
+                return;
+            }
+
+            String propId = findChangeDefenderPropId();
+            if (propId.isEmpty()) {
+                return;
+            }
+            JSONObject consumeJo = new JSONObject(
+                    AntForestRpcCall.consumePvpChangeDefenderProp(propId));
+            if (!MessageUtil.checkResultCode(TAG, consumeJo)) {
+                return;
+            }
+            Status.flagToday(CHANGE_DEFENDER_FLAG);
+            Log.forest("1V1换对手🔄我方[" + attackerEnergy + "g]少于对手[" + defenderEnergy
+                    + "g]，已使用换对手卡");
+
+            TimeUtil.sleep(3000);
+            JSONObject afterHome = new JSONObject(AntForestRpcCall.queryPvpHomeInfo());
+            if (!MessageUtil.checkResultCode(TAG, afterHome)) {
+                return;
+            }
+            JSONObject afterBattle = afterHome.optJSONObject("currentEnergyPvpBattleRecord");
+            if (afterBattle == null) {
+                return;
+            }
+            String newDefenderId = afterBattle.optString("defenderId", "");
+            if (!newDefenderId.isEmpty()) {
+                Log.forest("1V1换对手🔄新对手[" + afterBattle.optString("defenderDisplayName", "")
+                        + "]" + afterBattle.optInt("defenderEnergy", 0) + "g");
+            }
+        } catch (Throwable th) {
+            Log.err(TAG, "changeDefenderIfNeeded err:", th);
+        }
+    }
+
+    private static String findChangeDefenderPropId() throws JSONException {
+        JSONObject jo = new JSONObject(AntForestRpcCall.queryPvpChangeDefenderPropList());
+        if (!MessageUtil.checkResultCode(TAG, jo)) {
+            return "";
+        }
+        JSONArray propList = jo.optJSONArray("forestPropVOList");
+        if (propList == null) {
+            return "";
+        }
+        for (int i = 0; i < propList.length(); i++) {
+            JSONObject prop = propList.optJSONObject(i);
+            if (prop == null) {
+                continue;
+            }
+            if (!"pvpChangeDefenderCard".equals(prop.optString("propGroup", ""))) {
+                continue;
+            }
+            if (prop.optInt("holdsNum", 0) <= 0) {
+                continue;
+            }
+            JSONArray propIdList = prop.optJSONArray("propIdList");
+            if (propIdList == null || propIdList.length() == 0) {
+                continue;
+            }
+            String propId = propIdList.optString(0, "");
+            if (!propId.isEmpty()) {
+                return propId;
+            }
+        }
+        return "";
     }
 
     /** 检查并领取 1V1 待领奖励。 */
