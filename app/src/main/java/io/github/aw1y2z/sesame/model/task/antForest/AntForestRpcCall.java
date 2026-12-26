@@ -820,6 +820,21 @@ public class AntForestRpcCall {
         return ApplicationHook.requestString("alipay.antforest.forest.h5.queryPvpHomeInfo", args);
     }
 
+    public static String queryPvpGoldGuessContent(String adId, String adSlotId) {
+        String args = "[{\"adId\":\"" + StringUtil.escapeJson(adId) + "\",\"adSlotId\":\""
+                + StringUtil.escapeJson(adSlotId)
+                + "\",\"fromAct\":\"pvp_home_energy_supply_station\",\"source\":\"pvpHome\"}]";
+        return ApplicationHook.requestString("alipay.antforest.forest.h5.ad.queryAdContent", args);
+    }
+
+    public static String submitPvpGoldGuessAnswer(String adId, String adSlotId, String userAnswer) {
+        String args = "[{\"adId\":\"" + StringUtil.escapeJson(adId)
+                + "\",\"adSlotId\":\"" + StringUtil.escapeJson(adSlotId)
+                + "\",\"fromAct\":\"pvp_home_energy_supply_station\",\"source\":\"pvpHome\",\"userAnswer\":\""
+                + StringUtil.escapeJson(userAnswer) + "\"}]";
+        return ApplicationHook.requestString("alipay.antforest.forest.h5.ad.submitQuizAnswer", args);
+    }
+
     public static String queryOptionalPlay() {
         String args1 = "[{\"bizType\":\"ANTFOREST\",\"commonDegradeFilterRequest\":{\"appMode\":\"normal\",\"deviceLevel\":\"high\",\"platform\":\"Android\",\"unityDeviceLevel\":\"high\"},\"playTypeList\":[\"TASK_TRIGGER\",\"TOP_UP_COUPON\"],\"recentAppRecordList\":[],\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_COMMON\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]";
         return ApplicationHook.requestString("com.alipay.charitygamecenter.queryOptionalPlay", args1);
