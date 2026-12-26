@@ -820,6 +820,30 @@ public class AntForestRpcCall {
         return ApplicationHook.requestString("alipay.antforest.forest.h5.queryPvpHomeInfo", args);
     }
 
+    public static String queryPvpQuizContent(String adId, String adSlotId) {
+        String args = "[{\"adId\":\"" + StringUtil.escapeJson(adId) + "\",\"adSlotId\":\""
+                + StringUtil.escapeJson(adSlotId)
+                + "\",\"fromAct\":\"pvp_home_energy_supply_station\",\"source\":\"pvpHome\"}]";
+        return ApplicationHook.requestString("alipay.antforest.forest.h5.ad.queryAdContent", args);
+    }
+
+    public static String submitPvpQuizAnswer(String adId, String questionId, String userAnswer) {
+        String args = "[{\"adId\":\"" + StringUtil.escapeJson(adId)
+                + "\",\"fromAct\":\"pvp_home_energy_supply_station\",\"questionId\":\""
+                + StringUtil.escapeJson(questionId) + "\",\"source\":\"pvpHome\",\"userAnswer\":\""
+                + StringUtil.escapeJson(userAnswer) + "\"}]";
+        return ApplicationHook.requestString("alipay.antforest.forest.h5.ad.submitQuizAnswer", args);
+    }
+
+    public static String queryPvpQuizLotteryResult(String bizId) {
+        String extInfo = "{\"welfareLotteryBizIdList\":[\"" + StringUtil.escapeJson(bizId)
+                + "\"],\"welfareLotterySceneCode\":\"ANTFOREST_1v1BATTLE_DRAW\"}";
+        String args = "[{\"configVersionMap\":{},\"extInfo\":\"" + StringUtil.escapeJson(extInfo)
+                + "\",\"queryBizType\":\"queryWelfareLotteryResult\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\","
+                + "\"version\":\"20270201\"}]";
+        return ApplicationHook.requestString("alipay.antforest.forest.h5.queryMiscInfo", args);
+    }
+
     public static String queryOptionalPlay() {
         String args1 = "[{\"bizType\":\"ANTFOREST\",\"commonDegradeFilterRequest\":{\"appMode\":\"normal\",\"deviceLevel\":\"high\",\"platform\":\"Android\",\"unityDeviceLevel\":\"high\"},\"playTypeList\":[\"TASK_TRIGGER\",\"TOP_UP_COUPON\"],\"recentAppRecordList\":[],\"requestType\":\"RPC\",\"sceneCode\":\"ANTFOREST_COMMON\",\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"version\":\"" + VERSION + "\"}]";
         return ApplicationHook.requestString("com.alipay.charitygamecenter.queryOptionalPlay", args1);
