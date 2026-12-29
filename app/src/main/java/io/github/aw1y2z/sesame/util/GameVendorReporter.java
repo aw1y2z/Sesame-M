@@ -137,6 +137,7 @@ public final class GameVendorReporter {
                 case "awsdk": success = reportAwSdk(meta, appId, action, authCode, headers); break;
                 case "huanyou7": success = reportHuanyou7(meta, appId, action, authCode, headers); break;
                 case "zuiqiang": success = reportZuiqiang(meta, appId, action, authCode, headers); break;
+                case "zysdk": success = reportZysdk(meta, appId, action, authCode, headers); break;
                 default:
                     return new Result(false, "未支持的厂商协议：" + game.getSdk(), state);
             }
@@ -841,6 +842,72 @@ public final class GameVendorReporter {
         String resp = request("GET", submitUrl, "", headers);
         JSONObject json = new JSONObject(resp);
         boolean ok = "success".equals(json.optString("data"));
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    /** zysdk（农场叠叠叠）：Base64 JSON 登录 → alipayIncReport 上报动作，sign=md5(body+token)。 */
+    private static boolean reportZysdk(Meta meta, String appId, String action, String authCode,
+                                       Map<String, String> headers) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String base = paramOr(appId, "base", "https://api.vip888888.top/");
+        if (!base.endsWith("/")) {
+            base = base + "/";
+        }
+        String zyAppId = paramOr(appId, "app_id", "7428");
+        String platformId = paramOr(appId, "platform_id", "13");
+        String version = paramOr(appId, "version", "20250331V1.0.0");
+        String sdkVersion = paramOr(appId, "sdkVersion", "v1.0.1");
+        String loginToken = paramOr(appId, "loginToken", "KsrPfSdfQsld56WaPnYj8nfIVEaa7LDk");
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        JSONObject login = new JSONObject();
+        login.put("platform_id", platformId);
+        login.put("app_id", zyAppId);
+        login.put("param1", authCode);
+        login.put("param2", JSONObject.NULL);
+        login.put("param3", JSONObject.NULL);
+        login.put("channel_id", "");
+        login.put("jump_id", -1);
+        login.put("scene_id", 0);
+        login.put("share_id", 0);
+        login.put("version", version);
+        login.put("wx_version", "12.12.68.8000");
+        login.put("language", "zh-Hans");
+        login.put("sdk_version", sdkVersion);
+        login.put("wx_query", new JSONObject().put("channel", channel));
+        login.put("time", System.currentTimeMillis());
+        String loginBody = Base64.encodeToString(login.toString().getBytes(StandardCharsets.UTF_8),
+                Base64.NO_WRAP);
+        Map<String, String> loginHeaders = new LinkedHashMap<>(headers);
+        loginHeaders.put("Content-Type", "application/json");
+        loginHeaders.put("sign", md5(loginBody + loginToken));
+        String loginResp = post(base + "v1/login", loginBody, loginHeaders);
+        JSONObject lj = new JSONObject(loginResp);
+        JSONObject ld = lj.optJSONObject("data");
+        if (ld == null || ld.optString("token", "").isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#zysdk 登录失败，响应=" + loginResp);
+            return false;
+        }
+        String id = ld.optString("id", "");
+        String token = ld.optString("token", "");
+        JSONObject report = new JSONObject();
+        report.put("action_code", action);
+        report.put("action_finish_channel", channel);
+        report.put("time", System.currentTimeMillis());
+        String reportBody = Base64.encodeToString(report.toString().getBytes(StandardCharsets.UTF_8),
+                Base64.NO_WRAP);
+        Map<String, String> reportHeaders = new LinkedHashMap<>(headers);
+        reportHeaders.put("Content-Type", "application/json");
+        reportHeaders.put("sign", md5(reportBody + token));
+        reportHeaders.put("id", id);
+        reportHeaders.put("appid", zyAppId);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post(base + "v1/alipayIncReport", reportBody, reportHeaders);
+        JSONObject json = new JSONObject(resp);
+        boolean ok = json.optInt("status", -1) == 200;
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
