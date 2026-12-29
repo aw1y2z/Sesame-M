@@ -1087,6 +1087,8 @@ public final class GameVendorReporter {
         init.remove("action_code");
         try {
             jysdkPost(base + "/api/v1/app/init", init.toString(), jsonHeaders);
+        } catch (CancellationException e) {
+            throw e;
         } catch (Throwable ignored) {
         }
 

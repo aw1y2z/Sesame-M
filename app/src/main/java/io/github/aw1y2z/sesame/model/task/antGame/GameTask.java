@@ -1932,7 +1932,8 @@ public final class GameTask {
     /** 非 aslk2018 厂商经 GameVendorReporter 按 sdk 上报，单次失败即停 */
     private int reportViaVendor(String gameType, int eggCount, String channelOverride, BooleanSupplier reached) {
         int maxReports = Math.max(1, eggCount * this.requestsPerEgg);
-        String act = actions.isEmpty() || actions.get(0).isEmpty() ? action : actions.get(0);
+        String act = action != null && !action.isEmpty() ? action
+                : (actions.isEmpty() ? "" : actions.get(0));
         if (act == null || act.isEmpty()) {
             Log.error("游戏进度⚠️[" + gameType + "][" + title + "]缺少动作码，跳过");
             return 0;
