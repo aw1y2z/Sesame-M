@@ -6,7 +6,10 @@ import org.json.JSONObject;
 
 import io.github.aw1y2z.sesame.util.Log;
 import io.github.aw1y2z.sesame.util.MessageUtil;
+import io.github.aw1y2z.sesame.util.RandomUtil;
 import io.github.aw1y2z.sesame.util.Statistics;
+import io.github.aw1y2z.sesame.util.Status;
+import io.github.aw1y2z.sesame.util.TimeUtil;
 
 /**
  * 1V1 能量挑战：自动开启、查询对局、领取奖励。
@@ -15,6 +18,9 @@ import io.github.aw1y2z.sesame.util.Statistics;
 public final class AntForestPvp {
 
     private static final String TAG = AntForestV2.class.getSimpleName();
+    private static final String GOLD_GUESS_AD_ID = "BANNER#PVP_GOLD_GUESS";
+    private static final String GOLD_GUESS_AD_SLOT_ID = "PVP_HOME_QUIZ";
+    private static final String GOLD_GUESS_LOG_PREFIX = "猜涨跌";
 
     private AntForestPvp() {
     }
@@ -91,6 +97,115 @@ public final class AntForestPvp {
             Log.err(TAG, "queryPvpHomeInfo err:", th);
         }
 
+    }
+
+    /** 猜涨跌：随机选择看涨或看跌，已提交则记录待公布状态。 */
+    public static void answerGoldGuess() {
+        try {
+            JSONObject jo = new JSONObject(AntForestRpcCall.queryPvpHomeInfo());
+            if (!MessageUtil.checkResultCode(TAG, jo)) {
+                return;
+            }
+            answerGoldGuess(jo.optJSONObject("quizAdSlotInfo"));
+        } catch (Throwable th) {
+            Log.err(TAG, "answerGoldGuess err:", th);
+        }
+    }
+
+    private static void answerGoldGuess(JSONObject quizAdSlotInfo) {
+        if (quizAdSlotInfo == null) {
+            return;
+        }
+        try {
+            String adId = findGoldGuessAdId(quizAdSlotInfo);
+            if (adId.isEmpty()) {
+                return;
+            }
+            String adSlotId = quizAdSlotInfo.optString("adSlotId", "");
+            if (adSlotId.isEmpty()) {
+                adSlotId = GOLD_GUESS_AD_SLOT_ID;
+            }
+
+            JSONObject jo = new JSONObject(AntForestRpcCall.queryPvpGoldGuessContent(adId, adSlotId));
+            if (!MessageUtil.checkSuccess(TAG, jo)) {
+                return;
+            }
+            JSONObject content = jo.optJSONObject("content");
+            if (content == null) {
+                return;
+            }
+
+            String pageStatus = content.optString("pageStatus", "");
+            String tradingDate = content.optString("tradingDate", "");
+            String roundKey = tradingDate.isEmpty() ? adId : tradingDate;
+            long settlementTime = content.optLong("settlementTime", 0);
+            String settlementText = settlementTime > 0
+                    ? TimeUtil.getCommonDate(settlementTime) : tradingDate;
+
+            if ("GUESSABLE".equals(pageStatus)) {
+                String submittedFlag = "Forest::pvpGoldGuess::" + roundKey;
+                if (Status.hasFlagToday(submittedFlag)) {
+                    return;
+                }
+                String userAnswer = RandomUtil.nextInt(0, 2) == 0 ? "UP" : "DOWN";
+                String directionText = goldGuessDirectionText(userAnswer);
+                TimeUtil.sleep(500);
+                JSONObject submitJo = new JSONObject(AntForestRpcCall.submitPvpGoldGuessAnswer(
+                        content.optString("adId", adId), adSlotId, userAnswer));
+                if (!MessageUtil.checkSuccess(TAG, submitJo)) {
+                    return;
+                }
+                Status.flagToday(submittedFlag);
+                Log.forest(GOLD_GUESS_LOG_PREFIX + "🎲随机选择[" + directionText + "]"
+                        + (settlementText.isEmpty() ? "" : "，预计" + settlementText + "公布结果"));
+            } else if ("PENDING".equals(pageStatus)) {
+                String pendingLogFlag = "Forest::pvpGoldGuessPendingLog::" + roundKey;
+                if (Status.hasFlagToday(pendingLogFlag)) {
+                    return;
+                }
+                Status.flagToday(pendingLogFlag);
+                String directionText = goldGuessDirectionText(
+                        content.optString("predictDirection", ""));
+                Log.forest(GOLD_GUESS_LOG_PREFIX + "⏳已猜[" + directionText + "]"
+                        + (settlementText.isEmpty() ? "" : "，待" + settlementText + "公布结果"));
+            } else {
+                String stateLogFlag = "Forest::pvpGoldGuessState::" + roundKey + "::" + pageStatus;
+                if (Status.hasFlagToday(stateLogFlag)) {
+                    return;
+                }
+                Status.flagToday(stateLogFlag);
+                Log.forest(GOLD_GUESS_LOG_PREFIX + "📢状态[" + pageStatus + "]"
+                        + (settlementText.isEmpty() ? "" : "，时间[" + settlementText + "]"));
+            }
+        } catch (Throwable th) {
+            Log.err(TAG, "answerGoldGuess err:", th);
+        }
+    }
+
+    private static String findGoldGuessAdId(JSONObject quizAdSlotInfo) {
+        if (!quizAdSlotInfo.optBoolean("hitGoldGuess", false)) {
+            return "";
+        }
+        JSONArray adIdList = quizAdSlotInfo.optJSONArray("adIdList");
+        if (adIdList == null) {
+            return "";
+        }
+        for (int i = 0; i < adIdList.length(); i++) {
+            if (GOLD_GUESS_AD_ID.equals(adIdList.optString(i))) {
+                return GOLD_GUESS_AD_ID;
+            }
+        }
+        return "";
+    }
+
+    private static String goldGuessDirectionText(String direction) {
+        if ("UP".equals(direction)) {
+            return "看涨";
+        }
+        if ("DOWN".equals(direction)) {
+            return "看跌";
+        }
+        return direction.isEmpty() ? "未知" : direction;
     }
 
     /** 检查并领取 1V1 待领奖励。 */
