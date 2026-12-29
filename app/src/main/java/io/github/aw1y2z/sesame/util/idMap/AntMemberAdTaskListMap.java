@@ -4,7 +4,7 @@ import java.util.Map;
 
 import io.github.aw1y2z.sesame.util.FileUtil;
 
-/** 会员广告任务的任务名映射；与 {@link AntMemberTaskListMap} 分开存，两个下拉框各显示自己的候选。 */
+/** 会员任务（旧版）的任务名映射；与 {@link AntMemberTaskListMap} 分开存，两个下拉框各显示自己的候选。 */
 public class AntMemberAdTaskListMap {
 
     private static final StringMapStore STORE = new StringMapStore(ignoredUserId -> FileUtil.getAntMemberAdTaskListMapFile());

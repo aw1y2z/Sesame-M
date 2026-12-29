@@ -6,7 +6,7 @@ import java.util.Map;
 
 import io.github.aw1y2z.sesame.util.idMap.AntMemberAdTaskListMap;
 
-/** 会员广告任务黑名单候选项，数据源是 {@link AntMemberAdTaskListMap}，与会员任务列表互不复用。 */
+/** 会员任务（旧版）黑名单候选项，数据源是 {@link AntMemberAdTaskListMap}，与会员任务列表互不复用。 */
 public class AlipayAntMemberAdTaskList extends IdAndName {
     private static List<AlipayAntMemberAdTaskList> list;
 

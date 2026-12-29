@@ -59,7 +59,7 @@ public class AntMember extends BaseAntMember {
 
     /** 同轮核对配置（见 TaskAlternative.verify） */
     private static final TaskAlternative.VerifyConfig VERIFY_CFG = new TaskAlternative.VerifyConfig(
-            "AntMember", "AntMemberTaskList", "会员任务", "游戏中心", true, msg -> Log.other(msg));
+            "AntMember", "AntMemberTaskList", "会员任务（新版）", "游戏中心", true, msg -> Log.other(msg));
 
     /** 游戏中心宝箱每日上限（首页 {@code taskModule.dailyTaskCertCntUpperLimit} 的兜底值）。 */
     private static final int GAME_CENTER_CERT_LIMIT = 30;
@@ -78,7 +78,7 @@ public class AntMember extends BaseAntMember {
     private BooleanModelField AutoAntMemberTaskList;
     private SelectModelField AntMemberTaskList;
 
-    // 会员广告任务：独立开关 + 独立黑名单，与会员任务互不干扰（运行共用取数、各自过滤）
+    // 会员任务（旧版）：原「会员广告任务」开关，恢复重构前的会员任务流程；新版由 AntMemberTask 承载
     private BooleanModelField enableAdTask;
     private BooleanModelField AutoAntMemberAdTaskList;
     private SelectModelField AntMemberAdTaskList;
@@ -117,12 +117,12 @@ public class AntMember extends BaseAntMember {
     @Override
     public ModelFields getFields() {
         ModelFields modelFields = new ModelFields();
-        modelFields.addField(AntMemberTask = new BooleanModelField("AntMemberTask", "会员任务", false));
-        modelFields.addField(AutoAntMemberTaskList = new BooleanModelField("AutoAntMemberTaskList", "会员任务 | 自动黑名单", true).setDependsOn("AntMemberTask"));
-        modelFields.addField(AntMemberTaskList = new SelectModelField("AntMemberTaskList", "会员任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberTaskList::getList).setDependsOn("AutoAntMemberTaskList"));
-        modelFields.addField(enableAdTask = new BooleanModelField("AntMemberAdTask", "会员广告任务", false));
-        modelFields.addField(AutoAntMemberAdTaskList = new BooleanModelField("AutoAntMemberAdTaskList", "会员广告任务 | 自动黑名单", true).setDependsOn("AntMemberAdTask"));
-        modelFields.addField(AntMemberAdTaskList = new SelectModelField("AntMemberAdTaskList", "会员广告任务 | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberAdTaskList::getList).setDependsOn("AutoAntMemberAdTaskList"));
+        modelFields.addField(AntMemberTask = new BooleanModelField("AntMemberTask", "会员任务（新版）", false));
+        modelFields.addField(AutoAntMemberTaskList = new BooleanModelField("AutoAntMemberTaskList", "会员任务（新版） | 自动黑名单", true).setDependsOn("AntMemberTask"));
+        modelFields.addField(AntMemberTaskList = new SelectModelField("AntMemberTaskList", "会员任务（新版） | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberTaskList::getList).setDependsOn("AutoAntMemberTaskList"));
+        modelFields.addField(enableAdTask = new BooleanModelField("AntMemberAdTask", "会员任务（旧版）", false));
+        modelFields.addField(AutoAntMemberAdTaskList = new BooleanModelField("AutoAntMemberAdTaskList", "会员任务（旧版） | 自动黑名单", true).setDependsOn("AntMemberAdTask"));
+        modelFields.addField(AntMemberAdTaskList = new SelectModelField("AntMemberAdTaskList", "会员任务（旧版） | 黑名单列表", new LinkedHashSet<>(), AlipayAntMemberAdTaskList::getList).setDependsOn("AutoAntMemberAdTaskList"));
         modelFields.addField(memberSign = new BooleanModelField("memberSign", "会员签到", false));
         modelFields.addField(memberPointExchangeBenefit = new BooleanModelField("memberPointExchangeBenefit", "会员积分 | 兑换权益", false));
         modelFields.addField(memberPointExchangeBenefitList = new SelectModelField("memberPointExchangeBenefitList", "会员积分 | 权益列表", new LinkedHashSet<>(), MemberBenefit::getList).setDependsOn("memberPointExchangeBenefit"));
@@ -165,13 +165,15 @@ public class AntMember extends BaseAntMember {
             AntMemberAdTaskListMap.load();
             //初始任务列表
             if (!Status.hasFlagToday("BlackList::initMember")) {
-                initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(), AntMemberTask.getValue(), collectSesame.getValue());
+                initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(),
+                        AntMemberTask.getValue() || enableAdTask.getValue(), collectSesame.getValue());
                 Status.flagToday("BlackList::initMember");
             }
             else if (AntMemberTaskListMap.getMap().isEmpty() && !Status.hasFlagToday("BlackList::initMemberRecover")) {
                 // 当天已初始化过、映射却为空：补拉一次，否则配置页候选项会一直是空的
                 Status.flagToday("BlackList::initMemberRecover");
-                initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(), AntMemberTask.getValue(), collectSesame.getValue());
+                initMemberTaskListMap(AutoAntMemberTaskList.getValue(), AutoMemberCreditSesameTaskList.getValue(),
+                        AntMemberTask.getValue() || enableAdTask.getValue(), collectSesame.getValue());
             }
             
             if (memberSign.getValue()) {
@@ -184,7 +186,7 @@ public class AntMember extends BaseAntMember {
                         Status.flagToday("MemberTask::queryPointCertDone");
                     }
                 }
-                // 会员任务与会员广告任务合并：广告黑名单条目一并生效，广告任务并入统一任务处理
+                // 新版会员任务：统一任务列表（含浏览、游戏、广告任务），旧版黑名单条目一并生效
                 Set<String> memberBlacklist = new LinkedHashSet<>();
                 if (AntMemberTaskList.getValue() != null) {
                     memberBlacklist.addAll(AntMemberTaskList.getValue());
@@ -206,8 +208,18 @@ public class AntMember extends BaseAntMember {
                     whiteList.add("网商银行");
                     whiteList.add("蚂蚁积分");
                     whiteList.add("攒积分");
-                    MessageUtil.syncTaskBlackList("会员广告任务", "AntMemberAdTaskList", blackList, whiteList, AntMemberAdTaskList);
+                    MessageUtil.syncTaskBlackList("会员任务（旧版）", "AntMemberAdTaskList", blackList, whiteList, AntMemberAdTaskList);
                 }
+                // 旧版会员任务：恢复重构前的限时福利与赚积分任务取数/上报流程
+                if (!Status.hasFlagToday("MemberTask::queryPointCertDone")) {
+                    if (queryPointCert(1, 8)) {
+                        Status.flagToday("MemberTask::queryPointCertDone");
+                    }
+                }
+                Set<String> legacyBlacklist = AntMemberAdTaskList.getValue() == null
+                        ? new LinkedHashSet<>() : AntMemberAdTaskList.getValue();
+                LegacyMemberTaskRunner.runSignPageTaskList(false, legacyBlacklist);
+                LegacyMemberTaskRunner.runQueryAllStatusTaskList(false, legacyBlacklist);
             }
             
             if (!Status.hasFlagToday("MemberTask::memberPointExchangeBenefitDone")) {
@@ -329,6 +341,7 @@ public class AntMember extends BaseAntMember {
                 }
                 for (String name : normalNames) {
                     AntMemberTaskListMap.add(name, name);
+                    AntMemberAdTaskListMap.add(name, name);
                 }
                 for (String name : adNames) {
                     AntMemberTaskListMap.add(name, name);
@@ -353,7 +366,7 @@ public class AntMember extends BaseAntMember {
                     }
                     
                     // 2~4. 批量写回黑/白名单并保存
-                    MessageUtil.syncTaskBlackList("会员任务", "AntMemberTaskList", blackList, whiteList, AntMemberTaskList);
+                    MessageUtil.syncTaskBlackList("会员任务（新版）", "AntMemberTaskList", blackList, whiteList, AntMemberTaskList);
                 }
             }
             //初始化MemberCreditSesameTaskListMap
