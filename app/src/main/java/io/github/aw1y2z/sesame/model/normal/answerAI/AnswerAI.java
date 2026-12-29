@@ -37,6 +37,11 @@ public class AnswerAI extends Model {
     /** 当前生效的自定义AI实现；未配置时为 null，表示不调用AI */
     private static volatile CustomAI customAI;
 
+    /** AI 答题是否已启用且配置完整；未启用时调用方不应依赖 AI 返回结果。 */
+    public static boolean isAvailable() {
+        return Boolean.TRUE.equals(enable) && customAI != null;
+    }
+
     private final StringModelField customAIUrl = new StringModelField("customAIUrl", "自定义AI | 接口地址(根地址,如/v1)", "");
     private final StringModelField customAIModel = new StringModelField("customAIModel", "自定义AI | 模型名", "");
     private final StringModelField customAIKey = new StringModelField("customAIKey", "自定义AI | 令牌", "");
