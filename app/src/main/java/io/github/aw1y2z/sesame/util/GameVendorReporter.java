@@ -136,6 +136,7 @@ public final class GameVendorReporter {
                 case "askb48": success = reportAskb48(meta, appId, action, authCode); break;
                 case "awsdk": success = reportAwSdk(meta, appId, action, authCode, headers); break;
                 case "huanyou7": success = reportHuanyou7(meta, appId, action, authCode, headers); break;
+                case "zuiqiang": success = reportZuiqiang(meta, appId, action, authCode, headers); break;
                 default:
                     return new Result(false, "未支持的厂商协议：" + game.getSdk(), state);
             }
@@ -752,15 +753,19 @@ public final class GameVendorReporter {
             return false;
         }
         String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        String roleBase = paramOr(appId, "roleBase", "https://one-zfb-hy.moxigame.cn/hy-banhao-gameproxy");
+        String actionBase = paramOr(appId, "actionBase", "https://one-zfb-hy.moxigame.cn/xmty-hy-banhao-a");
+        String clientVersion = paramOr(appId, "clientVersion", "v2.47.0");
+        String targetServer = paramOr(appId, "targetServer", "onlineA");
         JSONObject role = new JSONObject();
         role.put("middleLoginData", middle);
         role.put("channel", channel);
         role.put("gameId", openId);
         role.put("entranceTags", new JSONObject());
         role.put("reqIdx", 1);
-        role.put("targetServer", "onlineA");
-        role.put("clientVersion", "v2.47.0");
-        String roleResp = post("https://one-zfb-hy.moxigame.cn/hy-banhao-gameproxy/api/role/login",
+        role.put("targetServer", targetServer);
+        role.put("clientVersion", clientVersion);
+        String roleResp = post(roleBase + "/api/role/login",
                 role.toString(), jsonHeaders);
         JSONObject rr = new JSONObject(roleResp);
         JSONObject roleData = rr.optJSONObject("data");
@@ -774,17 +779,53 @@ public final class GameVendorReporter {
         report.put("reqIdx", 2);
         report.put("gameId", gameId);
         report.put("token", token);
-        report.put("targetServer", "onlineA");
-        report.put("clientVersion", "v2.47.0");
+        report.put("targetServer", targetServer);
+        report.put("clientVersion", clientVersion);
         report.put("actionCode", action);
         report.put("finishChannel", channel);
         Objects.requireNonNull(REQUEST.get()).reporting = true;
-        String resp = post("https://one-zfb-hy.moxigame.cn/xmty-hy-banhao-a/api/api/redirectAlipay",
+        String resp = post(actionBase + "/api/api/redirectAlipay",
                 report.toString(), jsonHeaders);
         JSONObject json = new JSONObject(resp);
         JSONObject data = json.optJSONObject("data");
         boolean ok = json.optInt("code", -1) == 200 && data != null
                 && data.optString("code", "").equals("10000");
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    /** zuiqiang（最强/农场火柴人）：alipay/login 换 user_id → gameActionSubmit 上报动作。 */
+    private static boolean reportZuiqiang(Meta meta, String appId, String action, String authCode,
+                                          Map<String, String> headers) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String base = paramOr(appId, "base", "https://game.zuiqiangyingyu.net");
+        String appName = paramOr(appId, "app_name", "nchcrzfb");
+        String loginUrl = base + "/common/alipay/login?app_name=" + URLEncoder.encode(appName, "UTF-8")
+                + "&authorization_code=" + URLEncoder.encode(authCode, "UTF-8") + "&scope=auth_base";
+        String loginResp = request("GET", loginUrl, "", headers);
+        JSONObject loginJson = new JSONObject(loginResp);
+        JSONObject data = loginJson.optJSONObject("data");
+        JSONObject token = data == null ? null : data.optJSONObject("alipay_system_oauth_token_response");
+        String userId = token == null ? "" : token.optString("user_id", "");
+        if (userId.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#zuiqiang 登录未取到 user_id，响应=" + shorten(loginResp));
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        String timestamp = String.format(Locale.US, "%.3f", System.currentTimeMillis() / 1000.0);
+        String submitUrl = base + "/common/alipay/gameActionSubmit?app_name="
+                + URLEncoder.encode(appName, "UTF-8")
+                + "&alipay_user_id=" + URLEncoder.encode(userId, "UTF-8")
+                + "&action_code=" + URLEncoder.encode(action, "UTF-8")
+                + "&channel=" + URLEncoder.encode(channel, "UTF-8")
+                + "&timestamp=" + timestamp;
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = request("GET", submitUrl, "", headers);
+        JSONObject json = new JSONObject(resp);
+        boolean ok = "success".equals(json.optString("data"));
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
