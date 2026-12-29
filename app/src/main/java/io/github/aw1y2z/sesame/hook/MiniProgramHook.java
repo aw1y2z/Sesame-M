@@ -726,6 +726,7 @@ public final class MiniProgramHook {
                 String url = "";
                 String httpMethod = "GET";
                 String dataJson = "";
+                String headerJson = "";
                 if (params != null) {
                     url = params.get("url") == null ? "" : String.valueOf(params.get("url"));
                     httpMethod = params.get("method") == null ? "GET" : String.valueOf(params.get("method"));
@@ -734,6 +735,13 @@ public final class MiniProgramHook {
                         dataJson = d instanceof String ? (String) d : toJsonStringSafe(d);
                     } else {
                         dataJson = toJsonStringSafe(params);
+                    }
+                    Object h = params.get("headers");
+                    if (h == null) {
+                        h = params.get("header");
+                    }
+                    if (h != null) {
+                        headerJson = h instanceof String ? (String) h : toJsonStringSafe(h);
                     }
                 } else if (paramsObj != null) {
                     dataJson = toJsonStringSafe(paramsObj);
@@ -745,6 +753,13 @@ public final class MiniProgramHook {
                         if (m != null) {
                             httpMethod = String.valueOf(m);
                         }
+                        Object h = opt.invoke(paramsObj, "headers");
+                        if (h == null) {
+                            h = opt.invoke(paramsObj, "header");
+                        }
+                        if (h != null) {
+                            headerJson = toJsonStringSafe(h);
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
@@ -752,6 +767,10 @@ public final class MiniProgramHook {
                     return;
                 }
                 String body = dataJson.length() > 0 ? clip(deepPrettyJson(dataJson)) : "";
+                if (headerJson.length() > 0) {
+                    body = (body.length() > 0 ? body + "\n" : "")
+                            + "头: " + clip(headerJson.replaceAll("\\r?\\n", " "));
+                }
                 synchronized (crvPendingByUrl) {
                     List<String[]> list = crvPendingByUrl.get(url);
                     if (list == null) {
