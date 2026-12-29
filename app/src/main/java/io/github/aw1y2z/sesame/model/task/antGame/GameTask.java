@@ -1625,9 +1625,22 @@ public final class GameTask {
         return BY_APP_ID.get(appId);
     }
 
+    /** 游戏中心索引中是否已有该 appId 的名称或 gameId（有才值得按标题/盲试厂商识别） */
+    public static boolean hasIndexedGame(String appId) {
+        if (appId == null || appId.isEmpty()) {
+            return false;
+        }
+        return INDEX.containsKey(appId) || GAME_ID_INDEX.containsKey(appId);
+    }
+
+    /** 游戏中心索引里的游戏名，缺失返回空串 */
+    public static String indexedName(String appId) {
+        String name = appId == null ? null : INDEX.get(appId);
+        return name == null ? "" : name;
+    }
+
     /** 按任务标题匹配已收录游戏（取标题中出现的最长游戏名，避免短名误配）。 */
-    public static GameTask matchByTitle(String title) {
-        if (title == null || title.isEmpty()) {
+    public static GameTask matchByTitle(String title) {        if (title == null || title.isEmpty()) {
             return null;
         }
         GameTask best = null;

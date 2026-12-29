@@ -106,10 +106,22 @@ public final class GoldenBeansGameCenter {
                 }
 
                 attempted.add(candidate.key() + ":" + remainingDraws);
-                // 候选的 iepTaskId 就是该游戏的动作码，直接作为 action 交给协议上报
-                GameTask gameTask = GameTask.resolveOrDiscover(candidate.appId,
-                        goldenbeansRpcCall.GAME_CHANNEL, candidate.taskId,
-                        "金豆乐园:" + candidate.appId, null);
+                // 已收录直接用；未收录时优先用权益列表里的游戏名做标题推导/盲试厂商
+                String candidateTitle = "金豆乐园:" + candidate.appId;
+                GameTask gameTask;
+                if (!candidate.title.isEmpty()) {
+                    gameTask = GameTask.resolveAny(candidate.appId,
+                            goldenbeansRpcCall.GAME_CHANNEL, candidate.taskId, candidate.title);
+                } else if (GameTask.hasIndexedGame(candidate.appId)) {
+                    String indexed = GameTask.indexedName(candidate.appId);
+                    gameTask = GameTask.resolveAny(candidate.appId,
+                            goldenbeansRpcCall.GAME_CHANNEL, candidate.taskId,
+                            indexed.isEmpty() ? candidateTitle : indexed);
+                } else {
+                    gameTask = GameTask.resolveOrDiscover(candidate.appId,
+                            goldenbeansRpcCall.GAME_CHANNEL, candidate.taskId,
+                            candidateTitle, null);
+                }
                 if (gameTask == null) {
                     continue;
                 }
@@ -202,6 +214,7 @@ public final class GoldenBeansGameCenter {
                     }
                     GameCandidate candidate = new GameCandidate();
                     candidate.appId = appId;
+                    candidate.title = obj.optString("title", "").trim();
                     candidate.taskId = taskId;
                     candidate.taskStatus = taskStatus;
                     candidate.rightTimes = Math.max(benefit.optInt("rightTimes", 0), 0);
@@ -226,6 +239,7 @@ public final class GoldenBeansGameCenter {
     /** 金豆乐园中可上报的游戏权益候选 */
     private static final class GameCandidate {
         private String appId = "";
+        private String title = "";
         private String taskId = "";
         private String taskStatus = "";
         private int rightTimes;
