@@ -138,6 +138,7 @@ public final class GameVendorReporter {
                 case "huanyou7": success = reportHuanyou7(meta, appId, action, authCode, headers); break;
                 case "zuiqiang": success = reportZuiqiang(meta, appId, action, authCode, headers); break;
                 case "zysdk": success = reportZysdk(meta, appId, action, authCode, headers); break;
+                case "tgpax": success = reportTgpax(meta, appId, action, authCode, headers); break;
                 default:
                     return new Result(false, "未支持的厂商协议：" + game.getSdk(), state);
             }
@@ -908,6 +909,55 @@ public final class GameVendorReporter {
         String resp = post(base + "v1/alipayIncReport", reportBody, reportHeaders);
         JSONObject json = new JSONObject(resp);
         boolean ok = json.optInt("status", -1) == 200;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    /** tgpax（农场水排序）：token/alipay 换 JWT → login → alipay_api/increment_game_action。 */
+    private static boolean reportTgpax(Meta meta, String appId, String action, String authCode,
+                                       Map<String, String> headers) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String base = paramOr(appId, "base", "https://zfbvip.tgpax.cn/game/v3");
+        if (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        String version = paramOr(appId, "version", "1.2.0");
+        String scene = paramOr(appId, "scene", "zfb_nc");
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        Map<String, String> jsonHeaders = new LinkedHashMap<>(headers);
+        jsonHeaders.put("content-type", "application/json");
+        JSONObject tokenBody = new JSONObject();
+        tokenBody.put("appid", appId);
+        tokenBody.put("code", authCode);
+        tokenBody.put("version", version);
+        String tokenResp = post(base + "/token_api/token/alipay", tokenBody.toString(), jsonHeaders);
+        JSONObject tj = new JSONObject(tokenResp);
+        String token = tj.optString("token", "");
+        if (!"ok".equals(tj.optString("status", "")) || token.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#tgpax 取 token 失败，响应=" + shorten(tokenResp));
+            return false;
+        }
+        Map<String, String> authHeaders = new LinkedHashMap<>(jsonHeaders);
+        authHeaders.put("Authorization", token);
+        String loginResp = post(base + "/login_api/login",
+                new JSONObject().put("scene", scene).toString(), authHeaders);
+        JSONObject lj = new JSONObject(loginResp);
+        if (!"ok".equals(lj.optString("status", ""))) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#tgpax 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+        JSONObject report = new JSONObject();
+        report.put("action_code", action);
+        report.put("action_finish_channel", channel);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = post(base + "/alipay_api/increment_game_action", report.toString(), authHeaders);
+        JSONObject json = new JSONObject(resp);
+        JSONObject data = json.optJSONObject("data");
+        boolean ok = "ok".equals(json.optString("status", "")) && data != null
+                && "10000".equals(data.optString("code", ""));
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
