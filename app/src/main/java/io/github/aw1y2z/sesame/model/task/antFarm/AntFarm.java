@@ -541,6 +541,11 @@ public class AntFarm extends ModelTask {
                 family();
             }
 
+            // 亲密家庭请客与特殊食品都会消耗美食：先让家庭请客完成，再用剩余美食
+            if (useSpecialFood.getValue()) {
+                useSpecialFood();
+            }
+
             // 开宝箱
             if (drawGameCenterAward.getValue()) {
                 drawGameCenterAward();
@@ -768,15 +773,6 @@ public class AntFarm extends ModelTask {
                         if (MessageUtil.checkMemo(TAG, jo)) {
                             Log.farm("惊喜礼包🎁[" + foodSubType + "*" + foodCount + "]");
                         }
-                    }
-                }
-            }
-
-            if (useSpecialFood.getValue()) {
-                if (jo.has("cuisineList")) {
-                    JSONArray cuisineList = jo.getJSONArray("cuisineList");
-                    if (AnimalInteractStatus.HOME.name().equals(ownerAnimal.animalInteractStatus) && !AnimalFeedStatus.SLEEPY.name().equals(ownerAnimal.animalFeedStatus) && Status.canUseSpecialFoodToday()) {
-                        useFarmFood(cuisineList);
                     }
                 }
             }
@@ -2679,6 +2675,30 @@ public class AntFarm extends ModelTask {
             }
         });
         return list;
+    }
+
+    /**
+     * 使用特殊食品（美食）喂鸡：放在亲密家庭之后执行，确保家庭请客优先消耗美食。
+     * <p>重新获取动物状态，读取家庭请客后的最新 cuisineList，再用剩余美食喂鸡。
+     */
+    private void useSpecialFood() {
+        try {
+            if (!AnimalInteractStatus.HOME.name().equals(ownerAnimal.animalInteractStatus)
+                    || AnimalFeedStatus.SLEEPY.name().equals(ownerAnimal.animalFeedStatus)
+                    || !Status.canUseSpecialFoodToday()) {
+                return;
+            }
+            JSONObject jo = new JSONObject(AntFarmRpcCall.syncAnimalStatus(ownerFarmId));
+            if (!MessageUtil.checkMemo(TAG, jo)) {
+                return;
+            }
+            JSONArray cuisineList = jo.optJSONArray("cuisineList");
+            if (cuisineList != null && cuisineList.length() > 0) {
+                useFarmFood(cuisineList);
+            }
+        } catch (Throwable t) {
+            Log.err(TAG, "useSpecialFood err:", t);
+        }
     }
 
     private void useFarmFood(JSONArray cuisineList) {
