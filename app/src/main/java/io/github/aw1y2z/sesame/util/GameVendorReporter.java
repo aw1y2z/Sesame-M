@@ -139,6 +139,7 @@ public final class GameVendorReporter {
                 case "zuiqiang": success = reportZuiqiang(meta, appId, action, authCode, headers); break;
                 case "zysdk": success = reportZysdk(meta, appId, action, authCode, headers); break;
                 case "tgpax": success = reportTgpax(meta, appId, action, authCode, headers); break;
+                case "manyou": success = reportManyou(meta, appId, action, authCode); break;
                 default:
                     return new Result(false, "未支持的厂商协议：" + game.getSdk(), state);
             }
@@ -961,6 +962,92 @@ public final class GameVendorReporter {
         Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
                 + (ok ? "" : "，响应=" + shorten(resp)));
         return ok;
+    }
+
+    /** manyou（营救小鸡）：platformLogin → center/query → center/update → auth/login → alipay-report/report。 */
+    private static boolean reportManyou(Meta meta, String appId, String action, String authCode) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String mainBase = paramOr(appId, "mainBase", "https://jump.manyoukeji2024.com");
+        String gameBase = paramOr(appId, "gameBase", "https://s1jump.manyoukeji2024.com");
+        String secretKey = paramOr(appId, "secretKey", "wR98pbzVzdgF3p5AHMpZwaNU3WTuFVCn");
+        String thirdType = paramOr(appId, "thirdPlatformType", "2");
+        Map<String, String> p1 = new LinkedHashMap<>();
+        p1.put("thirdCode", authCode);
+        p1.put("thirdPlatformType", thirdType);
+        String p1Resp = manyouPost(mainBase, "/auth/platformLogin", p1, secretKey, "");
+        JSONObject j1 = new JSONObject(p1Resp);
+        JSONObject d1 = j1.optJSONObject("data");
+        String account = d1 == null ? "" : d1.optString("thirdAccount", "");
+        if (account.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#manyou 平台登录失败，响应=" + shorten(p1Resp));
+            return false;
+        }
+        Map<String, String> p2 = new LinkedHashMap<>();
+        p2.put("accountName", account);
+        manyouPost(mainBase, "/center/query", p2, secretKey, "");
+        Map<String, String> p3 = new LinkedHashMap<>();
+        p3.put("accountName", account);
+        p3.put("sid", "1");
+        manyouPost(gameBase, "/center/update", p3, secretKey, "");
+        Map<String, String> p4 = new LinkedHashMap<>();
+        p4.put("accountName", account);
+        p4.put("password", "");
+        p4.put("thirdCode", "");
+        p4.put("thirdPlatformType", thirdType);
+        String p4Resp = manyouPost(gameBase, "/auth/login", p4, secretKey, "");
+        JSONObject j4 = new JSONObject(p4Resp);
+        JSONObject d4 = j4.optJSONObject("data");
+        String token = d4 == null ? "" : d4.optString("accessToken", "");
+        String accountId = d4 == null ? "" : d4.optString("accountId", "");
+        if (token.isEmpty() || accountId.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#manyou 登录失败，响应=" + shorten(p4Resp));
+            return false;
+        }
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        Map<String, String> report = new LinkedHashMap<>();
+        report.put("account_id", accountId);
+        report.put("actionCode", action);
+        report.put("actionFinishChannel", channel);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = manyouPost(gameBase, "/alipay-report/report", report, secretKey, token);
+        JSONObject json = new JSONObject(resp);
+        boolean ok = json.optInt("code", -1) == 0 && "success".equals(json.optString("data", ""));
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    private static String manyouPost(String base, String path, Map<String, String> params,
+                                     String secretKey, String token) throws Exception {
+        Map<String, String> all = new LinkedHashMap<>(params);
+        all.put("time", String.valueOf(System.currentTimeMillis()));
+        List<String> keys = new ArrayList<>(all.keySet());
+        java.util.Collections.sort(keys);
+        StringBuilder raw = new StringBuilder();
+        for (String k : keys) {
+            if ("sign".equals(k)) {
+                continue;
+            }
+            raw.append(k).append('=').append(all.get(k)).append('&');
+        }
+        raw.append("url=").append(path).append("&key=").append(secretKey);
+        all.put("sign", md5(raw.toString()));
+        StringBuilder form = new StringBuilder();
+        for (Map.Entry<String, String> e : all.entrySet()) {
+            if (form.length() > 0) {
+                form.append('&');
+            }
+            form.append(URLEncoder.encode(e.getKey(), "UTF-8")).append('=')
+                    .append(URLEncoder.encode(e.getValue(), "UTF-8"));
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("Content-Type", "application/x-www-form-urlencoded");
+        if (token != null && !token.isEmpty()) {
+            headers.put("Authorization", "Bearer " + token);
+        }
+        return post(base + path, form.toString(), headers);
     }
 
     /** d3games 家族（msqyj/农场泡泡龙）：login 换 uid/openid/token → 动作提交；域名与接口由表 param 指定。 */
