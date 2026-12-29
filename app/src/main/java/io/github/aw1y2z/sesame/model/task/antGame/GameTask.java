@@ -414,9 +414,7 @@ public final class GameTask {
         try {
             if ("aslk2018".equals(game.getSdk())) {
                 for (int attempt = 0; attempt < 2; attempt++) {
-                    if (game.cachedToken == null || game.cachedToken.isEmpty()) {
-                        game.cachedToken = game.ensureToken();
-                    }
+                    game.cachedToken = game.ensureToken();
                     if (game.cachedToken == null || game.cachedToken.isEmpty()) {
                         return false;
                     }
@@ -597,9 +595,7 @@ public final class GameTask {
             if (tried++ >= 6) {
                 break;
             }
-            if (game.cachedToken == null || game.cachedToken.isEmpty()) {
-                game.cachedToken = game.ensureToken();
-            }
+            game.cachedToken = game.ensureToken();
             if (game.cachedToken == null || game.cachedToken.isEmpty()) {
                 Log.i("游戏任务⚠️[" + title + "]aslk 未取到 token");
                 return false;
@@ -1608,6 +1604,8 @@ public final class GameTask {
     /** 可上报的动作码列表；为空时用 {@link #action} */
     private final java.util.List<String> actions;
     private volatile String cachedToken; // 缓存登录Token
+    /** Token 所属账号：切号后缓存失效，避免第二个账号复用第一个账号的 Token */
+    private volatile String cachedTokenUid;
     /** 上次登录成功的时刻：窗口内复用 Token，避免同一游戏每轮/每次上报都重新登录 */
     private volatile long cachedTokenAt;
 
@@ -1729,6 +1727,7 @@ public final class GameTask {
         String token = postAslkLogin(authCode);
         if (token != null && !token.isEmpty()) {
             this.cachedToken = token;
+            this.cachedTokenUid = UserIdMap.getCurrentUid();
             this.cachedTokenAt = System.currentTimeMillis();
             // 登录是过程信息（每个游戏各自登录一次），进运行日志，不占「其他记录」
             Log.record("登录成功✅Token已获取[" + title + "]");
@@ -1816,14 +1815,19 @@ public final class GameTask {
         }
     }
 
-    /** 窗口内复用 Token，避免同一轮多次上报反复登录 */
+    /** 窗口内复用 Token，避免同一轮多次上报反复登录；Token 只对登录时的账号有效 */
     private String ensureToken() {
+        String uid = UserIdMap.getCurrentUid();
         if (cachedToken != null && !cachedToken.isEmpty()
+                && uid != null && !uid.isEmpty() && uid.equals(cachedTokenUid)
                 && System.currentTimeMillis() - cachedTokenAt < TOKEN_REUSE_MS) {
             return cachedToken;
         }
         cachedToken = login();
         cachedTokenAt = System.currentTimeMillis();
+        if (cachedToken == null || cachedToken.isEmpty()) {
+            cachedTokenUid = null;
+        }
         return cachedToken;
     }
 

@@ -20,10 +20,28 @@ public final class AuthCodeBridge {
     private static final String RES = "authcode_res.json";
     /** 结果有效期：授权码本身短期有效，这里只做进程间传递；给足 6 小时避免同一天反复取码 */
     private static final long TTL_MS = 6 * 60 * 60 * 1000L;
+    /** 键格式：uid|appId。授权码与登录账号绑定，切号后不能复用上一个账号的码 */
+    private static final String KEY_SEP = "|";
     private static final Object LOCK = new Object();
     private static volatile boolean loggedMissing;
 
     private AuthCodeBridge() {
+    }
+
+    private static String keyOf(String uid, String appId) {
+        if (uid == null || uid.isEmpty() || appId == null || appId.isEmpty()) {
+            return "";
+        }
+        return uid + KEY_SEP + appId;
+    }
+
+    /** 容器进程只拿到请求键，从中解析出 appId 去取码 */
+    public static String appIdOfKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return "";
+        }
+        int p = key.lastIndexOf(KEY_SEP);
+        return p >= 0 && p + 1 < key.length() ? key.substring(p + 1) : "";
     }
 
     private static File dir() {
@@ -41,9 +59,10 @@ public final class AuthCodeBridge {
         }
     }
 
-    /** 主进程：读已取到的码；过期返回 null */
-    public static String get(String appId) {
-        if (appId == null || appId.isEmpty()) {
+    /** 主进程：读已取到的码；过期或账号不匹配返回 null */
+    public static String get(String uid, String appId) {
+        String key = keyOf(uid, appId);
+        if (key.isEmpty()) {
             return null;
         }
         synchronized (LOCK) {
@@ -58,8 +77,11 @@ public final class AuthCodeBridge {
                     return null;
                 }
                 JSONObject obj = read(f);
-                JSONObject item = obj.optJSONObject(appId);
+                JSONObject item = obj.optJSONObject(key);
                 if (item == null) {
+                    return null;
+                }
+                if (!uid.equals(item.optString("uid", ""))) {
                     return null;
                 }
                 long ts = item.optLong("ts", 0);
@@ -74,9 +96,10 @@ public final class AuthCodeBridge {
         }
     }
 
-    /** 容器进程：写入取到的码 */
-    public static void put(String appId, String code) {
-        if (appId == null || appId.isEmpty() || code == null || code.isEmpty()) {
+    /** 主进程/容器进程：写入取到的码（按 uid+appId 隔离） */
+    public static void put(String uid, String appId, String code) {
+        String key = keyOf(uid, appId);
+        if (key.isEmpty() || code == null || code.isEmpty()) {
             return;
         }
         synchronized (LOCK) {
@@ -85,34 +108,49 @@ public final class AuthCodeBridge {
                 JSONObject obj = f.exists() ? read(f) : new JSONObject();
                 JSONObject item = new JSONObject();
                 item.put("code", code);
+                item.put("uid", uid);
+                item.put("appId", appId);
                 item.put("ts", System.currentTimeMillis());
-                obj.put(appId, item);
+                obj.put(key, item);
                 write(f, obj);
             } catch (Throwable ignored) {
             }
         }
     }
 
-    /** 主进程：登记一个待取码的 appId */
-    public static void request(String appId) {
-        if (appId == null || appId.isEmpty()) {
+    /** 容器进程：按请求键原样写回结果（键里带 uid+appId） */
+    public static void putKey(String key, String code) {
+        if (key == null || key.isEmpty() || code == null || code.isEmpty()) {
+            return;
+        }
+        int p = key.indexOf(KEY_SEP);
+        if (p <= 0 || p + 1 >= key.length()) {
+            return;
+        }
+        put(key.substring(0, p), key.substring(p + 1), code);
+    }
+
+    /** 主进程：按当前账号登记一个待取码请求 */
+    public static void request(String uid, String appId) {
+        String key = keyOf(uid, appId);
+        if (key.isEmpty()) {
             return;
         }
         synchronized (LOCK) {
             try {
                 File f = new File(dir(), REQ);
                 JSONObject obj = f.exists() ? read(f) : new JSONObject();
-                if (obj.has(appId)) {
+                if (obj.has(key)) {
                     return;
                 }
-                obj.put(appId, System.currentTimeMillis());
+                obj.put(key, System.currentTimeMillis());
                 write(f, obj);
             } catch (Throwable ignored) {
             }
         }
     }
 
-    /** 容器进程：取出待取码的 appId 列表（只含尚未消费的请求） */
+    /** 容器进程：取出待取码请求键列表（只含尚未消费的请求） */
     public static List<String> pending() {
         List<String> list = new ArrayList<>();
         synchronized (LOCK) {
@@ -134,8 +172,8 @@ public final class AuthCodeBridge {
     }
 
     /** 容器进程：消费一条待取码请求，保证同一请求只取一次、失败不无限重试 */
-    public static void consume(String appId) {
-        if (appId == null || appId.isEmpty()) {
+    public static void consume(String key) {
+        if (key == null || key.isEmpty()) {
             return;
         }
         synchronized (LOCK) {
@@ -145,10 +183,10 @@ public final class AuthCodeBridge {
                     return;
                 }
                 JSONObject obj = read(f);
-                if (!obj.has(appId)) {
+                if (!obj.has(key)) {
                     return;
                 }
-                obj.remove(appId);
+                obj.remove(key);
                 write(f, obj);
             } catch (Throwable ignored) {
             }

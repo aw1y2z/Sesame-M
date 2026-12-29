@@ -2,6 +2,7 @@ package io.github.aw1y2z.sesame.hook;
 
 import io.github.aw1y2z.sesame.util.XHelpers;
 import io.github.aw1y2z.sesame.util.Log;
+import io.github.aw1y2z.sesame.util.idMap.UserIdMap;
 import java.util.HashMap;
 import java.util.Collections;
 
@@ -30,23 +31,29 @@ public class AuthCodeHelper {
     private static final java.util.Map<String, Long> LAST_REQUEST =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** 优先读容器进程已取结果，本进程能取则取并共享，取不到则登记请求（主进程无 ariver 环境直取为 null，返回 null 时待下轮命中） */
+    /** 优先读当前账号对应的容器取码结果，本进程能取则取并共享，取不到则登记请求（授权码按 uid+appId 隔离） */
     public static String getAuthCode(String appId) {
-        String cached = AuthCodeBridge.get(appId);
+        String uid = UserIdMap.getCurrentUid();
+        if (uid == null || uid.isEmpty()) {
+            // 没有账号上下文时不读写跨进程缓存，避免把上一个账号的授权码带到下一个账号
+            return fetchDirect(appId);
+        }
+        String cached = AuthCodeBridge.get(uid, appId);
         if (cached != null) {
             return cached;
         }
         // 本进程能直接取则直接取；取不到才登记给容器进程取回
         String direct = fetchDirect(appId);
         if (direct != null) {
-            AuthCodeBridge.put(appId, direct);
+            AuthCodeBridge.put(uid, appId, direct);
             return direct;
         }
         long now = System.currentTimeMillis();
-        Long last = LAST_REQUEST.get(appId);
+        String reqKey = uid + "|" + appId;
+        Long last = LAST_REQUEST.get(reqKey);
         if (last == null || now - last > REQUEST_COOLDOWN_MS) {
-            LAST_REQUEST.put(appId, now);
-            AuthCodeBridge.request(appId);
+            LAST_REQUEST.put(reqKey, now);
+            AuthCodeBridge.request(uid, appId);
         }
         return null;
     }
