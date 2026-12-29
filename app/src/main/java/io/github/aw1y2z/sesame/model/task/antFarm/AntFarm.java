@@ -2679,17 +2679,22 @@ public class AntFarm extends ModelTask {
 
     /**
      * 使用特殊食品（美食）喂鸡：放在亲密家庭之后执行，确保家庭请客优先消耗美食。
-     * <p>重新获取动物状态，读取家庭请客后的最新 cuisineList，再用剩余美食喂鸡。
+     * <p>先同步动物状态刷新 ownerAnimal 与 cuisineList，再判断小鸡是否在家并喂食。
      */
     private void useSpecialFood() {
         try {
+            if (!Status.canUseSpecialFoodToday()) {
+                return;
+            }
+            String resp = AntFarmRpcCall.syncAnimalStatus(ownerFarmId);
+            JSONObject jo = new JSONObject(resp);
+            if (!MessageUtil.checkMemo(TAG, jo)) {
+                return;
+            }
+            parseSyncAnimalStatusResponse(resp);
             if (!AnimalInteractStatus.HOME.name().equals(ownerAnimal.animalInteractStatus)
                     || AnimalFeedStatus.SLEEPY.name().equals(ownerAnimal.animalFeedStatus)
                     || !Status.canUseSpecialFoodToday()) {
-                return;
-            }
-            JSONObject jo = new JSONObject(AntFarmRpcCall.syncAnimalStatus(ownerFarmId));
-            if (!MessageUtil.checkMemo(TAG, jo)) {
                 return;
             }
             JSONArray cuisineList = jo.optJSONArray("cuisineList");

@@ -13,7 +13,6 @@ import java.util.regex.Pattern;
 import io.github.aw1y2z.sesame.model.normal.answerAI.AnswerAI;
 import io.github.aw1y2z.sesame.util.Log;
 import io.github.aw1y2z.sesame.util.MessageUtil;
-import io.github.aw1y2z.sesame.util.RandomUtil;
 import io.github.aw1y2z.sesame.util.Statistics;
 import io.github.aw1y2z.sesame.util.Status;
 import io.github.aw1y2z.sesame.util.TimeUtil;
@@ -109,9 +108,13 @@ public final class AntForestPvp {
 
     }
 
-    /** 回收竞猜：拿到题目后按 AI 或随机选项提交，并记录立即发放的抽奖结果。 */
+    /** 回收竞猜：仅在有 AI 答题时提交，并记录立即发放的抽奖结果。 */
     private static void answerRecycleQuiz(JSONObject quizAdSlotInfo) {
         if (quizAdSlotInfo == null) {
+            return;
+        }
+        if (!AnswerAI.isAvailable()) {
+            Log.i(TAG, QUIZ_LOG_PREFIX + "未配置AI，跳过回收竞猜");
             return;
         }
         try {
@@ -176,6 +179,10 @@ public final class AntForestPvp {
             }
 
             int selectedIndex = chooseAnswerIndex(content.optString("questionText", ""), answerTexts);
+            if (selectedIndex < 0) {
+                Log.i(TAG, QUIZ_LOG_PREFIX + "未配置AI或未匹配到选项，跳过提交");
+                return;
+            }
             String userAnswer = answerIds.get(selectedIndex);
             String userAnswerText = answerTexts.get(selectedIndex);
             String submitAdId = content.optString("adId", adId);
@@ -207,18 +214,13 @@ public final class AntForestPvp {
         }
     }
 
-    /** 有 AI 答题时交给 AI，否则随机选一个答案。 */
+    /** 仅用 AI 选择答案；未配置 AI 或未匹配选项时返回 -1，禁止随机提交。 */
     private static int chooseAnswerIndex(String questionText, List<String> answerTexts) {
-        if (AnswerAI.isAvailable()) {
-            String aiAnswer = AnswerAI.getAnswer(questionText, answerTexts);
-            int aiIndex = answerTexts.indexOf(aiAnswer);
-            if (aiIndex >= 0) {
-                return aiIndex;
-            }
+        if (!AnswerAI.isAvailable()) {
+            return -1;
         }
-        int randomIndex = RandomUtil.nextInt(0, answerTexts.size());
-        Log.record(QUIZ_LOG_PREFIX + "🎲随机选择[" + answerTexts.get(randomIndex) + "]");
-        return randomIndex;
+        String aiAnswer = AnswerAI.getAnswer(questionText, answerTexts);
+        return answerTexts.indexOf(aiAnswer);
     }
 
     /** 竞猜提交后服务端会直接生成抽奖结果，这里查询并记录能量和道具。 */
