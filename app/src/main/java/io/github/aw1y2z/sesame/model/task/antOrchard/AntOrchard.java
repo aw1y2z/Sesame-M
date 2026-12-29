@@ -70,7 +70,8 @@ public class AntOrchard extends ModelTask {
     private BooleanModelField assistFriend;
     private SelectModelField assistFriendList;
     private BooleanModelField orchardChouChouLe;
-    private BooleanModelField supportAgriScratch;
+    // 助农刮刮卡功能暂时下线，保留实现供后续复用
+    // private BooleanModelField supportAgriScratch;
     private BooleanModelField AutoOrchardChouChouLeTaskList;
     private SelectModelField OrchardChouChouLeTaskList;
     private static int fertilizerProgress = 0;
@@ -128,7 +129,8 @@ public class AntOrchard extends ModelTask {
         modelFields.addField(orchardChouChouLe = new BooleanModelField("orchardChouChouLe", "抽抽乐(阿肥寻宝记)", false));
         modelFields.addField(AutoOrchardChouChouLeTaskList = new BooleanModelField("AutoOrchardChouChouLeTaskList", "抽抽乐任务 | 自动黑名单", true).setDependsOn("orchardChouChouLe"));
         modelFields.addField(OrchardChouChouLeTaskList = new SelectModelField("OrchardChouChouLeTaskList", "抽抽乐任务 | 黑名单列表", new LinkedHashSet<>(), AlipayOrchardChouChouLeTaskList::getList).setDependsOn("AutoOrchardChouChouLeTaskList"));
-        modelFields.addField(supportAgriScratch = new BooleanModelField("supportAgriScratch", "助农刮刮卡 | 自动刮卡与领奖", false));
+        // 助农刮刮卡功能暂时下线，保留实现供后续复用
+        // modelFields.addField(supportAgriScratch = new BooleanModelField("supportAgriScratch", "助农刮刮卡 | 自动刮卡与领奖", false));
         return modelFields;
     }
 
@@ -181,9 +183,10 @@ public class AntOrchard extends ModelTask {
             }
 
             // 助农刮刮卡（独立开关）
-            if (supportAgriScratch.getValue()) {
-                handleSupportAgriScratch();
-            }
+            // 功能暂时下线，保留实现供后续复用
+            // if (supportAgriScratch.getValue()) {
+            //     handleSupportAgriScratch();
+            // }
 
             // 完成游戏时长任务: 极速模拟游玩悬浮球游戏领肥料
             if (receiveOrchardGameStay.getValue()) {
