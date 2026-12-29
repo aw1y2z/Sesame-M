@@ -140,6 +140,7 @@ public final class GameVendorReporter {
                 case "zysdk": success = reportZysdk(meta, appId, action, authCode, headers); break;
                 case "tgpax": success = reportTgpax(meta, appId, action, authCode, headers); break;
                 case "manyou": success = reportManyou(meta, appId, action, authCode); break;
+                case "jysdk": success = reportJysdk(meta, appId, action, authCode, headers); break;
                 default:
                     return new Result(false, "未支持的厂商协议：" + game.getSdk(), state);
             }
@@ -1048,6 +1049,158 @@ public final class GameVendorReporter {
             headers.put("Authorization", "Bearer " + token);
         }
         return post(base + path, form.toString(), headers);
+    }
+
+    /** jysdk（解压俄罗斯方块）：app/init → platform/login → platform/action_report。 */
+    private static boolean reportJysdk(Meta meta, String appId, String action, String authCode,
+                                       Map<String, String> headers) throws Exception {
+        if (authCode == null || authCode.isEmpty()) {
+            return false;
+        }
+        String base = paramOr(appId, "base", "https://pt-sdk-api.jingyougz.com");
+        String appKey = paramOr(appId, "app_key", "ofHCFJVjdl7Wr169G5uSOmXjKaMEIniT");
+        String jyAppId = paramOr(appId, "app_id", "1750390480");
+        String channelId = paramOr(appId, "channel_id", "1036");
+        String clientVer = paramOr(appId, "client_ver", "7.2.5");
+        String sdkVer = paramOr(appId, "sdk_ver", "1.4.16");
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        Map<String, String> jsonHeaders = new LinkedHashMap<>(headers);
+        jsonHeaders.put("content-type", "application/json");
+        String traceId = System.currentTimeMillis() / 1000L + randomAlnum(32);
+        String deviceId = System.currentTimeMillis() / 1000L + randomAlnum(22);
+        JSONObject deviceInfo = new JSONObject();
+        deviceInfo.put("screenWidth", 1080);
+        deviceInfo.put("screenHeight", 2400);
+        deviceInfo.put("windowWidth", 392);
+        deviceInfo.put("windowHeight", 872);
+        deviceInfo.put("pixelRatio", 2.75);
+        deviceInfo.put("model", Build.MODEL == null ? "" : Build.MODEL);
+        deviceInfo.put("system", Build.VERSION.RELEASE == null ? "17" : Build.VERSION.RELEASE);
+        deviceInfo.put("platform", "Android");
+        deviceInfo.put("version", alipayVersion());
+        deviceInfo.put("language", "zh-Hans");
+        deviceInfo.put("isIphoneXSeries", false);
+
+        JSONObject init = jysdkBase(jyAppId, channelId, clientVer, sdkVer, channel, traceId, deviceId,
+                deviceInfo, appKey);
+        init.remove("pf_session");
+        init.remove("action_code");
+        try {
+            jysdkPost(base + "/api/v1/app/init", init.toString(), jsonHeaders);
+        } catch (Throwable ignored) {
+        }
+
+        JSONObject login = jysdkBase(jyAppId, channelId, clientVer, sdkVer, channel, traceId, deviceId,
+                deviceInfo, appKey);
+        login.put("pf_session", authCode);
+        String loginResp = jysdkPost(base + "/api/v1/platform/login", login.toString(), jsonHeaders);
+        JSONObject lj = new JSONObject(loginResp);
+        JSONObject ld = lj.optJSONObject("data");
+        JSONObject user = ld == null ? null : ld.optJSONObject("user");
+        String token = ld == null ? "" : ld.optString("token", "");
+        if (lj.optInt("code", -1) != 0 || user == null || token.isEmpty()) {
+            Log.debug("游戏任务⏭️[" + meta.name + "]#jysdk 登录失败，响应=" + shorten(loginResp));
+            return false;
+        }
+        JSONObject report = jysdkBase(jyAppId, channelId, clientVer, sdkVer, channel, traceId, deviceId,
+                deviceInfo, appKey);
+        report.put("open_id", user.optString("open_id", ""));
+        report.put("pf_openid", user.optString("pf_openid", ""));
+        report.put("user_id", user.optString("user_id", ""));
+        report.put("action_code", action);
+        Map<String, String> authHeaders = new LinkedHashMap<>(jsonHeaders);
+        authHeaders.put("Authorization", "Bearer " + token);
+        Objects.requireNonNull(REQUEST.get()).reporting = true;
+        String resp = jysdkPost(base + "/api/v1/platform/action_report", report.toString(), authHeaders);
+        JSONObject json = new JSONObject(resp);
+        boolean ok = json.optInt("code", -1) == 0;
+        Log.debug("游戏任务🎮厂商上报[" + meta.name + "]#" + action + " 结果=" + (ok ? "成功" : "失败")
+                + (ok ? "" : "，响应=" + shorten(resp)));
+        return ok;
+    }
+
+    private static JSONObject jysdkBase(String jyAppId, String channelId, String clientVer, String sdkVer,
+                                        String channel, String traceId, String deviceId, JSONObject deviceInfo,
+                                        String appKey) throws Exception {
+        long t = System.currentTimeMillis() / 1000L;
+        JSONObject body = new JSONObject();
+        body.put("action_finish_channel", channel);
+        body.put("ad_group", 0);
+        body.put("aid", 0);
+        body.put("app_id", jyAppId);
+        body.put("brand", "");
+        body.put("channel_id", channelId);
+        body.put("client_ver", clientVer);
+        body.put("device_id", deviceId);
+        body.put("device_info", deviceInfo);
+        body.put("device_uuid", deviceId);
+        body.put("from_share_ad_group", 0);
+        body.put("from_share_aid", 0);
+        body.put("from_share_id", "");
+        body.put("from_share_image_id", 0);
+        body.put("from_share_user", "");
+        body.put("model", Build.MODEL == null ? "" : Build.MODEL);
+        body.put("open_id", "");
+        body.put("os", "android");
+        body.put("os_ver", Build.VERSION.RELEASE == null ? "17" : Build.VERSION.RELEASE);
+        body.put("pf_openid", "");
+        body.put("query", new JSONObject().put("channel", channel));
+        body.put("referrer", new JSONObject());
+        body.put("scene", "unknown");
+        body.put("sdk_type", "minigame");
+        body.put("sdk_ver", sdkVer);
+        body.put("t", t);
+        body.put("trace_id", traceId);
+        body.put("user_id", "");
+        String sign = md5("ad_group=0&aid=0&app_id=" + jyAppId + "&channel_id=" + channelId
+                + "&client_ver=" + clientVer + "&device_id=" + deviceId
+                + "&os=android&os_ver=" + body.optString("os_ver")
+                + "&sdk_type=minigame&sdk_ver=" + sdkVer + "&t=" + t
+                + "&trace_id=" + traceId + appKey);
+        body.put("sign", sign);
+        return body;
+    }
+
+    private static final okhttp3.OkHttpClient JYSDK_HTTP = new okhttp3.OkHttpClient.Builder()
+            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .build();
+
+    /** JYSDK 服务端只接受 HTTP/2，普通 HttpURLConnection 会返回 500。 */
+    private static String jysdkPost(String url, String body, Map<String, String> headers) throws Exception {
+        RequestState state = Objects.requireNonNull(REQUEST.get());
+        state.requireCurrent();
+        okhttp3.Request.Builder builder = new okhttp3.Request.Builder()
+                .url(url)
+                .post(okhttp3.RequestBody.create(body,
+                        okhttp3.MediaType.parse("application/json; charset=utf-8")));
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                builder.header(entry.getKey(), entry.getValue());
+            }
+        }
+        state.requireCurrent();
+        if (state.reporting) {
+            state.writeStarted = true;
+        }
+        try (okhttp3.Response response = JYSDK_HTTP.newCall(builder.build()).execute()) {
+            state.httpStatus = response.code();
+            String text = response.body() == null ? "" : response.body().string();
+            state.response = text;
+            if (response.code() < 200 || response.code() >= 300) {
+                throw new IOException("厂商请求失败：HTTP=" + response.code() + " url=" + url);
+            }
+            return text;
+        }
+    }
+
+    private static String randomAlnum(int len) {
+        String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            sb.append(alphabet.charAt(RANDOM.nextInt(alphabet.length())));
+        }
+        return sb.toString();
     }
 
     /** d3games 家族（msqyj/农场泡泡龙）：login 换 uid/openid/token → 动作提交；域名与接口由表 param 指定。 */
