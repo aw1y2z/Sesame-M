@@ -17,6 +17,11 @@ public class AntDodoRpcCall {
                 "[{}]");
     }
 
+    public static String provideEnergy(String userId) {
+        return ApplicationHook.requestString("alipay.antdodo.rpc.provideEnergy",
+                "[{\"source\":\"ANTDODO_COMBO_REVEAL_ENERGY\",\"userId\":\"" + userId + "\"}]");
+    }
+
     public static String taskEntrance() {
         return ApplicationHook.requestString("alipay.antdodo.rpc.h5.taskEntrance",
                 "[{\"statusList\":[\"TODO\",\"FINISHED\"]}]");
