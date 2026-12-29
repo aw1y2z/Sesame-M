@@ -899,6 +899,10 @@ public final class GameVendorReporter {
         rp.put("ver", ver);
         report.put("gameid", gameId);
         rp.put("gameid", gameId);
+        if ("1".equals(param(appId, "submitAppid"))) {
+            report.put("appid", appId);
+            rp.put("appid", appId);
+        }
         report.put("sign_type", "md5");
         rp.put("sign_type", "md5");
         report.put("time_stamp", String.valueOf(ts));
