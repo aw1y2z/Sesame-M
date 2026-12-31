@@ -553,13 +553,13 @@ public final class GameTask {
                     }
                     done++;
                 }
-                // 厂商 S2S 回传有延迟，发完轮询等落账（命中即停），超时再换下一候选
+                // 厂商 S2S 回传有延迟（实测可到 40s+），发完轮询等落账（命中即停），超时再换下一候选
                 if (verify != null) {
                     boolean finished = false;
-                    int polls = ci == 1 ? 3 : 1;
+                    int polls = ci == 1 ? 10 : 4;
                     try {
                         for (int p = 0; p < polls && !finished; p++) {
-                            Thread.sleep(ci == 1 ? 4_000L : 3_000L);
+                            Thread.sleep(5_000L);
                             finished = verify.getAsBoolean();
                         }
                     } catch (InterruptedException e) {
@@ -633,8 +633,10 @@ public final class GameTask {
             }
             if (!finished && verify != null) {
                 try {
-                    Thread.sleep(2000);
-                    finished = Boolean.TRUE.equals(verify.getAsBoolean());
+                    for (int p = 0; p < 4 && !finished; p++) {
+                        Thread.sleep(3_000L);
+                        finished = Boolean.TRUE.equals(verify.getAsBoolean());
+                    }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return false;

@@ -135,36 +135,51 @@ public final class GoldenBeansGameCenter {
                 GoldenBeansSupport.pause(interval);
                 // 金豆乐园场景必须使用专用上报渠道 "goldenbean"，
                 // 否则游戏服会接受上报（code=1）但支付宝侧权益不推进，表现为"砸蛋/游戏任务无效"
-                int successes = gameTask.reportSync("金豆乐园:" + gameTask.getTitle(), remaining,
-                        goldenbeansRpcCall.GAME_CHANNEL);
-                if (successes <= 0) {
-                    failed.add(candidate.key());
-                    Log.record("金豆乐园⚠️[" + gameTask.getTitle() + "]上报失败#本轮跳过该游戏");
-                    continue;
+                // 单次上报不一定够推进 1 次权益（every_10 类动作需多次），未推进时再补发，最多 3 批
+                boolean progressed = false;
+                boolean reportFailed = false;
+                JSONObject afterCandidateJo;
+                int afterQuota = quotaCanUse;
+                int afterUsed = usedQuota;
+                GameCandidate afterCandidate = null;
+                for (int batch = 0; batch < 3 && !progressed; batch++) {
+                    int successes = gameTask.reportSync("金豆乐园:" + gameTask.getTitle(), remaining,
+                            goldenbeansRpcCall.GAME_CHANNEL);
+                    if (successes <= 0) {
+                        if (batch == 0) {
+                            failed.add(candidate.key());
+                            reportFailed = true;
+                            Log.record("金豆乐园⚠️[" + gameTask.getTitle() + "]上报失败#本轮跳过该游戏");
+                        }
+                        break;
+                    }
+                    GoldenBeansSupport.pause(interval);
+                    afterCandidateJo = GoldenBeansSupport.parse(goldenbeansRpcCall.fetchGameList());
+                    if (afterCandidateJo == null) {
+                        return false;
+                    }
+                    JSONObject afterRights = GoldenBeansSupport.findObject(afterCandidateJo, "gameCenterDrawRights");
+                    afterQuota = afterRights != null
+                            ? Math.max(afterRights.optInt("quotaCanUse", quotaCanUse), 0) : quotaCanUse;
+                    afterUsed = afterRights != null
+                            ? Math.max(afterRights.optInt("usedQuota", usedQuota), 0) : usedQuota;
+                    afterCandidate = collect(afterCandidateJo).get(candidate.key());
+                    boolean candidateProgressed = afterCandidate != null
+                            && afterCandidate.rightTimes > candidate.rightTimes;
+                    boolean rightsProgressed = afterQuota > quotaCanUse || afterUsed > usedQuota;
+                    progressed = candidateProgressed || rightsProgressed;
                 }
-
-                JSONObject after = GoldenBeansSupport.parse(goldenbeansRpcCall.fetchGameList());
-                if (after == null) {
-                    return false;
-                }
-                JSONObject afterRights = GoldenBeansSupport.findObject(after, "gameCenterDrawRights");
-                int afterQuota = afterRights != null
-                        ? Math.max(afterRights.optInt("quotaCanUse", quotaCanUse), 0) : quotaCanUse;
-                int afterUsed = afterRights != null
-                        ? Math.max(afterRights.optInt("usedQuota", usedQuota), 0) : usedQuota;
-                GameCandidate afterCandidate = collect(after).get(candidate.key());
-                boolean candidateProgressed = afterCandidate != null
-                        && afterCandidate.rightTimes > candidate.rightTimes;
-                boolean rightsProgressed = afterQuota > quotaCanUse || afterUsed > usedQuota;
-                if (candidateProgressed || rightsProgressed) {
+                if (progressed) {
                     Log.goldenBeans("金豆乐园🎮[" + gameTask.getTitle() + "]权益["
                             + candidate.rightTimes + "→"
                             + (afterCandidate != null ? afterCandidate.rightTimes : candidate.rightTimes)
                             + "]#抽奖次数[" + quotaCanUse + "→" + afterQuota + "]");
                     continue;
                 }
-                Status.flagToday(skipFlag(candidate));
-                Log.record("金豆乐园⚠️[" + gameTask.getTitle() + "]状态未推进#今日不再尝试该游戏");
+                if (!reportFailed) {
+                    Status.flagToday(skipFlag(candidate));
+                    Log.record("金豆乐园⚠️[" + gameTask.getTitle() + "]状态未推进#今日不再尝试该游戏");
+                }
                 continue;
             }
             Log.record("金豆乐园⚠️达到收敛轮次上限[" + MAX_ROUND + "]");
