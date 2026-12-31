@@ -98,9 +98,10 @@ public final class GameVendorReporter {
             state.requireCurrent();
             Meta meta = new Meta(game, channel);
             String appId = game.getAppId();
-            String authCode = game.getSdk().equals("yyxxgame") ? "" : AuthCodeHelper.getAuthCode(appId);
+            String sdk = game.getSdk();
+            String authCode = ("yyxxgame".equals(sdk) || "vigame".equals(sdk)) ? "" : AuthCodeHelper.getAuthCode(appId);
             state.requireCurrent();
-            if (!game.getSdk().equals("yyxxgame") && (authCode == null || authCode.isEmpty())) {
+            if (!"yyxxgame".equals(sdk) && !"vigame".equals(sdk) && (authCode == null || authCode.isEmpty())) {
                 state.stopped = true;
                 return new Result(false, "厂商登录失败：授权码为空", state);
             }
@@ -141,6 +142,7 @@ public final class GameVendorReporter {
                 case "tgpax": success = reportTgpax(meta, appId, action, authCode, headers); break;
                 case "manyou": success = reportManyou(meta, appId, action, authCode); break;
                 case "jysdk": success = reportJysdk(meta, appId, action, authCode, headers); break;
+                case "vigame": success = reportVigame(meta, appId, action); break;
                 default:
                     return new Result(false, "未支持的厂商协议：" + game.getSdk(), state);
             }
@@ -371,6 +373,15 @@ public final class GameVendorReporter {
     }
 
     /** haligame：get_openid → user_action_submit。 */
+    /**
+     * vigame（工匠小能手）：动作由游戏经支付宝自定义游戏事件上报（my.gameBiz.reportCustomEvent），
+     * 动作码即事件码，无厂商动作 HTTP 接口。
+     */
+    private static boolean reportVigame(Meta meta, String appId, String action) {
+        String channel = meta.channel == null || meta.channel.isEmpty() ? "other" : meta.channel;
+        return GameEventReporter.reportCustomGameEvent(appId, channel, channel, action, meta.version);
+    }
+
     private static boolean reportHaligame(Meta meta, String appId, String action, String authCode,
                                           Map<String, String> headers) throws Exception {
         JSONObject auth = new JSONObject();

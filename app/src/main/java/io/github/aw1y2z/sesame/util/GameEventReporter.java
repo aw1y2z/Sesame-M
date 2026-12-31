@@ -71,6 +71,22 @@ public final class GameEventReporter {
         Log.i("游戏行为📣已上报#" + appId + "#scene=" + scene + "#chInfo=" + ch);
     }
 
+    /**
+     * 支付宝自定义游戏事件（my.gameBiz.reportCustomEvent）：动作码即事件码，适用于经该通道上报的厂商。
+     * <p>同时发 boot_flow 104221（type 为自定义事件码），与官方 SDK 行为一致。
+     */
+    public static boolean reportCustomGameEvent(String appId, String sceneId, String chInfo,
+                                                String eventId, String gameVersion) {
+        if (appId == null || appId.isEmpty() || eventId == null || eventId.isEmpty()) {
+            return false;
+        }
+        String scene = sceneId == null || sceneId.isEmpty() ? SCENE_FOREST_LEYUAN : sceneId;
+        String ch = chInfo == null || chInfo.isEmpty() ? scene : chInfo;
+        reportGameEvent(appId, scene, ch, eventId, 0, "my.reportCustomEvent", gameVersion, "2.2.17");
+        reportGameBootFlow(appId, eventId);
+        return true;
+    }
+
     private static void reportGameEvent(String appId, String scene, String chInfo, String eventId,
                                         long elapsed, String source, String gameVersion, String engineVer) {
         try {
