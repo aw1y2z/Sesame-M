@@ -162,11 +162,12 @@ public class AntFarm extends ModelTask {
     private BooleanModelField gameCenterBuyMallItem;
     private SelectAndCountModelField gameCenterBuyMallItemList;
     private BooleanModelField kitchen;
-    private BooleanModelField aiKitchen;                       // 小鸡大厨(AI 厨房)
-    private BooleanModelField aiKitchenCook;                   // 小鸡大厨 | 自动做美食
-    private BooleanModelField aiKitchenFinishTask;             // 小鸡大厨 | 自动完成任务
-    private BooleanModelField AutoAntKitchenTaskList;          // 小鸡大厨 | 自动黑名单
-    private SelectModelField AntKitchenTaskList;               // 小鸡大厨 | 黑名单列表
+    // 小鸡大厨本期活动已结束，暂时下线，保留实现供后续复用
+    // private BooleanModelField aiKitchen;                       // 小鸡大厨(AI 厨房)
+    // private BooleanModelField aiKitchenCook;                   // 小鸡大厨 | 自动做美食
+    // private BooleanModelField aiKitchenFinishTask;             // 小鸡大厨 | 自动完成任务
+    // private BooleanModelField AutoAntKitchenTaskList;          // 小鸡大厨 | 自动黑名单
+    // private SelectModelField AntKitchenTaskList;               // 小鸡大厨 | 黑名单列表
     private BooleanModelField useSpecialFood;
     @Getter
     private IntegerModelField useSpecialFoodCountLimit;
@@ -267,14 +268,15 @@ public class AntFarm extends ModelTask {
         // 兑奖次数下限设为 1：勾选即至少兑奖 1 次，避免默认 0 导致勾选不生效
         modelFields.addField(gameCenterBuyMallItemList = new SelectAndCountModelField("gameCenterBuyMallItemList", "小鸡乐园 | 兑奖", new LinkedHashMap<>(), GameCenterMallItem::getList, "请填写兑奖次数(每日)", 1, 100).setDependsOn("gameCenterBuyMallItem"));
         modelFields.addField(kitchen = new BooleanModelField("kitchen", "小鸡厨房", false));
-        modelFields.addField(aiKitchen = new BooleanModelField("aiKitchen", "小鸡大厨", false));
-        modelFields.addField(aiKitchenCook = new BooleanModelField("aiKitchenCook", "小鸡大厨 | 自动做美食", false)
-                .setDependsOn("aiKitchen"));
-        // 只申报浏览/签到类任务，充值、游戏、社交类不会自动做
-        modelFields.addField(aiKitchenFinishTask = new BooleanModelField("aiKitchenFinishTask", "小鸡大厨 | 自动完成任务", true)
-                .setDependsOn("aiKitchen"));
-        modelFields.addField(AutoAntKitchenTaskList = new BooleanModelField("AutoAntKitchenTaskList", "小鸡大厨 | 自动黑名单", true).setDependsOn("aiKitchen"));
-        modelFields.addField(AntKitchenTaskList = new SelectModelField("AntKitchenTaskList", "小鸡大厨 | 黑名单列表", new LinkedHashSet<>(), AlipayAntKitchenTaskList::getList).setDependsOn("AutoAntKitchenTaskList"));
+        // 小鸡大厨本期活动已结束，暂时下线，保留实现供后续复用
+        // modelFields.addField(aiKitchen = new BooleanModelField("aiKitchen", "小鸡大厨", false));
+        // modelFields.addField(aiKitchenCook = new BooleanModelField("aiKitchenCook", "小鸡大厨 | 自动做美食", false)
+        //         .setDependsOn("aiKitchen"));
+        // // 只申报浏览/签到类任务，充值、游戏、社交类不会自动做
+        // modelFields.addField(aiKitchenFinishTask = new BooleanModelField("aiKitchenFinishTask", "小鸡大厨 | 自动完成任务", true)
+        //         .setDependsOn("aiKitchen"));
+        // modelFields.addField(AutoAntKitchenTaskList = new BooleanModelField("AutoAntKitchenTaskList", "小鸡大厨 | 自动黑名单", true).setDependsOn("aiKitchen"));
+        // modelFields.addField(AntKitchenTaskList = new SelectModelField("AntKitchenTaskList", "小鸡大厨 | 黑名单列表", new LinkedHashSet<>(), AlipayAntKitchenTaskList::getList).setDependsOn("AutoAntKitchenTaskList"));
         modelFields.addField(chickenDiary = new BooleanModelField("chickenDiary", "小鸡日记", false));
         modelFields.addField(harvestProduce = new BooleanModelField("harvestProduce", "收取爱心鸡蛋", false));
         modelFields.addField(receiveFarmToolReward = new BooleanModelField("receiveFarmToolReward", "收取道具奖励", false));
@@ -431,11 +433,11 @@ public class AntFarm extends ModelTask {
                 }
             }
 
-            // 小鸡大厨（AI 厨房）：与上面的小鸡厨房是两套独立玩法，逻辑在 AntKitchen
-            if (aiKitchen.getValue()) {
-                AntKitchen.execute(aiKitchenCook.getValue(), aiKitchenFinishTask.getValue(),
-                        AntKitchenTaskList.getValue(), AutoAntKitchenTaskList.getValue());
-            }
+            // 小鸡大厨本期活动已结束，暂时下线，保留实现供后续复用
+            // if (aiKitchen.getValue()) {
+            //     AntKitchen.execute(aiKitchenCook.getValue(), aiKitchenFinishTask.getValue(),
+            //             AntKitchenTaskList.getValue(), AutoAntKitchenTaskList.getValue());
+            // }
 
             if (chickenDiary.getValue()) {
                 queryChickenDiary("");
