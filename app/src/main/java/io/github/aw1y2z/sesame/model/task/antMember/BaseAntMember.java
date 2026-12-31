@@ -235,6 +235,35 @@ public abstract class BaseAntMember extends ModelTask {
         return true;
     }
 
+    /**
+     * 收集任务名候选（配置页候选用）。
+     * <p>复用 {@link #fetchTaskList} 的同一轮缓存，初始化阶段不再自行请求列表接口，避免同一轮重复取数被限流。
+     */
+    static void collectCandidates(Set<String> normalNames, Set<String> adNames) {
+        if (normalNames == null || adNames == null) {
+            return;
+        }
+        ListResult res = fetchTaskList(false);
+        if (res == null || res.risk || !res.ok) {
+            return;
+        }
+        for (TaskItem it : res.tasks) {
+            if (it.name == null || it.name.isEmpty()) {
+                continue;
+            }
+            if (it.adTask) {
+                adNames.add(it.name);
+            } else {
+                normalNames.add(it.name);
+            }
+        }
+        for (String name : res.historyDoneNames) {
+            if (name != null && !name.isEmpty()) {
+                normalNames.add(name);
+            }
+        }
+    }
+
     /** 会员任务统一入口：合并会员任务与广告任务，共用一次列表取数。 */
     protected void runMemberTaskList(Set<String> blacklist) {
         ListResult res = fetchTaskList(false);
@@ -672,7 +701,7 @@ public abstract class BaseAntMember extends ModelTask {
         }
     }
 
-    private ListResult fetchTaskList(boolean force) {
+    private static ListResult fetchTaskList(boolean force) {
         String uid = UserIdMap.getCurrentUid();
         long now = System.currentTimeMillis();
         synchronized (BaseAntMember.class) {
@@ -702,6 +731,7 @@ public abstract class BaseAntMember extends ModelTask {
                     JSONObject mainJo = new JSONObject(AntMemberRpcCall.signPageTaskListV2());
                     TimeUtil.sleep(500L);
                     if (isRiskControl(mainJo)) {
+                        res.risk = true;
                         markRisk();
                         logOnceResult("memberv2::risk", LABEL + "⏭️任务列表被平台限流，今日暂停");
                     } else if (!isSuccess(mainJo)) {
@@ -720,21 +750,22 @@ public abstract class BaseAntMember extends ModelTask {
                         mainOk = mainRes.ok;
                     }
                 } catch (Throwable t) {
-                    Log.err(TAG, "signPageTaskListV2 err:", t);
+                    Log.err(AUX_TAG, "signPageTaskListV2 err:", t);
                     if (!force) {
                         handleFetchFailure("请求异常");
                     }
                 }
             }
+            // 任一列表接口返回 1009 即视为风控态：不再发后续列表请求，也跳过福利列表
             long welfareUntil = Status.getIntFlagToday(INT_WELFARE_COOLDOWN);
-            if (welfareUntil <= now / 1000L) {
+            if (!res.risk && !Status.hasFlagToday(FLAG_LIST_RISK) && welfareUntil <= now / 1000L) {
                 try {
                     JSONObject welfareJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
                     TimeUtil.sleep(400L);
                     if (isRiskControl(welfareJo)) {
-                        Status.setIntFlagToday(INT_WELFARE_COOLDOWN,
-                                (int) (now / 1000L + WELFARE_COOLDOWN_SEC));
-                        logOnceResult("memberv2::welfareRisk", LABEL + "⏭️限时福利列表被平台限流，稍后重试");
+                        res.risk = true;
+                        markRisk();
+                        logOnceResult("memberv2::welfareRisk", LABEL + "⏭️限时福利列表被平台限流，今日暂停");
                     } else if (isSuccess(welfareJo)) {
                         ListResult welfare = parseResult(welfareJo, SOURCE_WELFARE);
                         for (TaskItem item : welfare.tasks) {
@@ -747,10 +778,14 @@ public abstract class BaseAntMember extends ModelTask {
                                 (int) (now / 1000L + WELFARE_COOLDOWN_SEC));
                     }
                 } catch (Throwable t) {
-                    Log.err(TAG, "queryAllStatusTaskListV2 err:", t);
+                    Log.err(AUX_TAG, "queryAllStatusTaskListV2 err:", t);
                     Status.setIntFlagToday(INT_WELFARE_COOLDOWN,
                             (int) (now / 1000L + WELFARE_COOLDOWN_SEC));
                 }
+            }
+            if (res.risk) {
+                res.ok = false;
+                return res;
             }
             res.ok = mainOk || welfareOk;
             if (!res.ok) {
@@ -766,7 +801,7 @@ public abstract class BaseAntMember extends ModelTask {
         }
     }
 
-    private ListResult handleFetchFailure(String reason) {
+    private static ListResult handleFetchFailure(String reason) {
         int failures = Status.getIntFlagToday(INT_FETCH_FAIL) + 1;
         Status.setIntFlagToday(INT_FETCH_FAIL, failures);
         Status.setIntFlagToday(INT_FETCH_COOLDOWN,
@@ -776,12 +811,12 @@ public abstract class BaseAntMember extends ModelTask {
             Status.flagToday(FLAG_LIST_FAILED);
             r.failedAllDay = true;
         } else {
-            Log.i(TAG, "任务列表获取失败(" + reason + ")，第" + failures + "/" + MAX_FETCH_FAILURES + "次，稍后重试");
+            Log.i(AUX_TAG, "任务列表获取失败(" + reason + ")，第" + failures + "/" + MAX_FETCH_FAILURES + "次，稍后重试");
         }
         return r;
     }
 
-    private ListResult parseResult(JSONObject jo, String source) {
+    private static ListResult parseResult(JSONObject jo, String source) {
         ListResult res = new ListResult();
         res.ok = true;
         try {
@@ -804,7 +839,7 @@ public abstract class BaseAntMember extends ModelTask {
             collectHistoryDone(root.optJSONArray("taskHistoryVOList"), res, today, dayStart);
             collectHistoryDone(jo.optJSONArray("taskHistoryList"), res, today, dayStart);
         } catch (Throwable t) {
-            Log.err(TAG, "parseResult err:", t);
+            Log.err(AUX_TAG, "parseResult err:", t);
             res.ok = false;
         }
         return res;
@@ -1187,7 +1222,7 @@ public abstract class BaseAntMember extends ModelTask {
         Log.i(TAG, message);
     }
 
-    private void logOnceResult(String flag, String message) {
+    private static void logOnceResult(String flag, String message) {
         if (Status.hasFlagToday(flag)) {
             return;
         }

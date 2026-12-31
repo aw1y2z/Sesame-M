@@ -314,31 +314,10 @@ public class AntMember extends BaseAntMember {
                 }
                 while (hasNextPage);
                 
-                // 新接口为主、旧接口兼容兜底；只补候选，不改已选黑名单
+                // 只补候选，不改已选黑名单；复用同一轮列表缓存，避免初始化再单独打列表接口触发限流
                 Set<String> normalNames = new LinkedHashSet<>();
                 Set<String> adNames = new LinkedHashSet<>();
-                JSONObject taskListJo = null;
-                try {
-                    taskListJo = new JSONObject(AntMemberRpcCall.signPageTaskListV2());
-                } catch (Throwable ignored) {
-                }
-                if (BaseAntMember.isSuccess(taskListJo)) {
-                    BaseAntMember.collectCandidateNames(taskListJo, normalNames, adNames);
-                }
-                taskListJo = null;
-                try {
-                    taskListJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskListV2());
-                } catch (Throwable ignored) {
-                }
-                if (!BaseAntMember.isSuccess(taskListJo)) {
-                    try {
-                        taskListJo = new JSONObject(AntMemberRpcCall.queryAllStatusTaskList());
-                    } catch (Throwable ignored) {
-                    }
-                }
-                if (BaseAntMember.isSuccess(taskListJo)) {
-                    BaseAntMember.collectCandidateNames(taskListJo, normalNames, adNames);
-                }
+                BaseAntMember.collectCandidates(normalNames, adNames);
                 for (String name : normalNames) {
                     AntMemberTaskListMap.add(name, name);
                     AntMemberAdTaskListMap.add(name, name);
