@@ -581,6 +581,9 @@ public final class GameTask {
                         + "/" + times + "]");
                 return true;
             }
+            if (result != null && !result.message.isEmpty()) {
+                Log.i("游戏任务⏭️[" + title + "#" + action + "]上报未成功：" + result.message);
+            }
         }
         Log.record("游戏任务⚠️[" + title + "]动作候选全部失败");
         return false;

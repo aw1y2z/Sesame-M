@@ -890,7 +890,15 @@ public final class MiniProgramHook {
             return obj.toString();
         }
         if (obj instanceof byte[]) {
-            return "<byte[" + ((byte[]) obj).length + "]>";
+            byte[] data = (byte[]) obj;
+            if (data.length == 0) {
+                return "<byte[0]>";
+            }
+            int limit = Math.min(data.length, 8192);
+            byte[] slice = limit == data.length ? data : java.util.Arrays.copyOf(data, limit);
+            String b64 = android.util.Base64.encodeToString(slice, android.util.Base64.NO_WRAP);
+            return "<byte[" + data.length + "] b64[" + limit + "]: " + b64
+                    + (limit < data.length ? "...(clip)" : "") + ">";
         }
         if (depth <= 0 || visited.size() > 512) {
             return obj.getClass().getSimpleName();
