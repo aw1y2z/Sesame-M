@@ -526,7 +526,8 @@ public final class GameTask {
         }
         // aslk2018 走游戏自身的 taskReport 专用接口（不在 GameVendorReporter 里）
         if ("aslk2018".equals(game.sdk)) {
-            return reportAslkCandidates(game, channel, title, candidates, verify);
+            return reportAslkCandidates(game, channel, title, candidates, verify,
+                    preferredAction, preferredCount);
         }
         int ci = 0;
         for (String action : candidates) {
@@ -592,7 +593,8 @@ public final class GameTask {
     /** aslk2018 按候选动作走 taskReport 上报；token 复用，失败时清缓存重新登录取一次。 */
     private static boolean reportAslkCandidates(GameTask game, String channel, String title,
                                                 java.util.List<String> candidates,
-                                                BooleanSupplier verify) {
+                                                BooleanSupplier verify,
+                                                String preferredAction, int preferredCount) {
         int tried = 0;
         for (String action : candidates) {
             if (tried++ >= 6) {
@@ -603,7 +605,12 @@ public final class GameTask {
                 Log.i("游戏任务⚠️[" + title + "]aslk 未取到 token");
                 return false;
             }
-            int times = Math.min(repeatTimes(title, action), 30);
+            // 服务端给定目标次数时优先用于首个候选（与厂商分支一致），避免标题数字认不出时少报
+            boolean usePreferredCount = preferredCount > 0
+                    && (action.equals(preferredAction) || (preferredAction == null && tried == 1));
+            int times = usePreferredCount
+                    ? Math.min(Math.max(preferredCount, 1), 30)
+                    : Math.min(repeatTimes(title, action), 30);
             int done = 0;
             boolean finished = false;
             for (int i = 1; i <= times; i++) {
@@ -1100,7 +1107,7 @@ public final class GameTask {
             String text = title == null ? "" : title
                     .replaceAll("\\d+\\s*(?:克|g|G|元|次机会|分钟|秒)", " ");
             java.util.regex.Matcher tm = java.util.regex.Pattern
-                    .compile("(\\d+)\\s*(?:个居民订单|居民订单|个订单|订单|个|只|关|次|单|笔|级|条)(?!机会)").matcher(text);
+                    .compile("(\\d+)\\s*(?:个居民订单|居民订单|个订单|订单|个|只|关|次|单|笔|级|条|辆)(?!机会)").matcher(text);
             if (tm.find()) {
                 target = Integer.parseInt(tm.group(1));
             }
