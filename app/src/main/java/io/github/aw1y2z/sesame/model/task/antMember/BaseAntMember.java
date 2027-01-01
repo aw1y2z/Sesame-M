@@ -37,8 +37,7 @@ public abstract class BaseAntMember extends ModelTask {
     private static final String SOURCE_MAIN = "main";
     private static final String SOURCE_WELFARE = "welfare";
 
-    /** 列表结果进程内缓存：主列表与限时福利共享同一次取数 */
-    private static final long CACHE_TTL_MS = 60_000L;
+    /** 列表结果进程内缓存：当日首次成功后整天复用，避免每轮重复取数触发平台限流 */
     /** 空列表后的短冷却：避免每轮空刷，但不整天锁死 */
     private static final long EMPTY_COOLDOWN_SEC = 600L;
     /** 限时福利列表失败后的短冷却 */
@@ -63,6 +62,9 @@ public abstract class BaseAntMember extends ModelTask {
 
     private static final Pattern PASS_COUNT_PATTERN =
             Pattern.compile("(?:通过|通|过|闯)\\s*(\\d+)\\s*关");
+    /** 游戏任务标题兜底：玩XX通过/通关/闯关/升级/完成… */
+    private static final Pattern GAME_TITLE_PATTERN =
+            Pattern.compile("^去?玩.+(?:通过|通关|闯关|升级|完成)");
 
     private static String cacheUid = "";
     private static long cacheAtMs = 0L;
@@ -150,6 +152,11 @@ public abstract class BaseAntMember extends ModelTask {
             String actionUrl = cfg == null ? "" : cfg.optString("actionUrl", "");
             it.appId = extractUrlParam(actionUrl, "appId");
             it.channel = extractUrlParam(actionUrl, "channel");
+            // 列表未必下发 memberTaskType：按标题与动作链接兜底识别游戏任务
+            if (!it.gameTask && !it.appId.isEmpty()
+                    && GAME_TITLE_PATTERN.matcher(it.name).find()) {
+                it.gameTask = true;
+            }
             it.source = source == null ? SOURCE_MAIN : source;
             return it;
         }
@@ -706,7 +713,7 @@ public abstract class BaseAntMember extends ModelTask {
         long now = System.currentTimeMillis();
         synchronized (BaseAntMember.class) {
             if (!force && cachedResult != null && Objects.equals(cacheUid, uid)
-                    && now - cacheAtMs < CACHE_TTL_MS) {
+                    && TimeUtil.isSameDay(cacheAtMs, now)) {
                 return cachedResult;
             }
             // 主任务列表与限时福利（逛15秒赚积分等）各自独立：主列表被风控/失败时仍要请求并处理限时福利
